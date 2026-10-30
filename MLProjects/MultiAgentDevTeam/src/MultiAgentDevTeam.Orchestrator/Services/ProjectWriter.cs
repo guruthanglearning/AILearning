@@ -21,6 +21,9 @@ public record ProjectWriteResult
     /// <summary>The location the request asked for, when it named one.</summary>
     public string? RequestedFolder { get; init; }
 
+    /// <summary>The same folder as this process reaches it (under the drive mount in a container).</summary>
+    public string? LocalFolder { get; init; }
+
     public IReadOnlyList<string> Files { get; init; } = [];
     public string Message { get; init; } = string.Empty;
 }
@@ -29,6 +32,13 @@ public interface IProjectWriter
 {
     Task<ProjectWriteResult> WriteAsync(
         string requirement, Guid sessionId, IReadOnlyDictionary<ArtifactType, string> artifacts, CancellationToken ct = default);
+
+    /// <summary>
+    /// Saves every artifact as its own .md file under artifacts/ in the project <paramref name="project"/>
+    /// wrote, with an index.html that shows them as expandable sections. Run last, so the Verifier's report is included.
+    /// </summary>
+    Task<ProjectWriteResult> WriteArtifactsAsync(
+        string requirement, ProjectWriteResult project, IReadOnlyDictionary<ArtifactType, string> artifacts, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -42,10 +52,8 @@ public partial class ProjectWriter : IProjectWriter
     private static readonly ArtifactType[] CodeSources =
         [ArtifactType.SourceCode, ArtifactType.TestResults, ArtifactType.DeploymentConfig];
 
-    // Written whole into docs/ so the design and review notes travel with the code
-    private static readonly ArtifactType[] DocSources =
-        [ArtifactType.Requirements, ArtifactType.Architecture, ArtifactType.Documentation,
-         ArtifactType.ReviewNotes, ArtifactType.SecurityReport];
+    /// <summary>Holds the artifact .md files and their index page; agent files aimed here are skipped.</summary>
+    public const string ArtifactsFolder = "artifacts";
 
     private const int MaxFiles = 500;
 
@@ -104,23 +112,14 @@ public partial class ProjectWriter : IProjectWriter
             }
 
             var root = Path.GetFullPath(local);
-            foreach (var file in files)
-            {
-                var target = Path.GetFullPath(Path.Combine(root, file.Path));
-                if (!target.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                // CreateNew: a file something else put there in the meantime is an error, never overwritten
-                await using var stream = new FileStream(target, FileMode.CreateNew, FileAccess.Write);
-                await using var writer = new StreamWriter(stream, new UTF8Encoding(false));
-                await writer.WriteAsync(file.Content.AsMemory(), ct);
-            }
+            await WriteFilesAsync(root, files, ct);
 
             _logger.LogInformation("Wrote {Count} project files for session {SessionId} to {Folder}", files.Count, sessionId, folder);
             return new ProjectWriteResult
             {
                 Written = true,
                 Folder = folder,
+                LocalFolder = root,
                 RequestedFolder = requested,
                 Files = files.Select(f => f.Path).ToList(),
                 Message = $"📁 Wrote {files.Count} files to {folder}"
@@ -134,6 +133,69 @@ public partial class ProjectWriter : IProjectWriter
         finally
         {
             WriteLock.Release();
+        }
+    }
+
+    public async Task<ProjectWriteResult> WriteArtifactsAsync(
+        string requirement, ProjectWriteResult project, IReadOnlyDictionary<ArtifactType, string> artifacts, CancellationToken ct = default)
+    {
+        if (!project.Written || project.LocalFolder is null)
+            return new ProjectWriteResult();
+
+        var sections = ArtifactSections(artifacts);
+        var files = sections
+            .Select(s => new ProjectFile($"{ArtifactsFolder}/{s.File}", s.Markdown))
+            .Append(new ProjectFile($"{ArtifactsFolder}/index.html", ArtifactPage.Build(requirement, sections)))
+            .ToList();
+        var folder = JoinHost(project.Folder!, ArtifactsFolder);
+        try
+        {
+            await WriteFilesAsync(project.LocalFolder, files, ct);
+            return new ProjectWriteResult
+            {
+                Written = true,
+                Folder = folder,
+                LocalFolder = Path.Combine(project.LocalFolder, ArtifactsFolder),
+                Files = files.Select(f => f.Path).ToList(),
+                Message = $"📄 Saved {sections.Count} artifacts as .md files in {folder}; open index.html there to browse them"
+            };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            _logger.LogWarning(ex, "Could not write the artifact files to {Folder}", folder);
+            return new ProjectWriteResult { Message = $"⚠️ Could not save the artifact files: {ex.Message}" };
+        }
+    }
+
+    /// <summary>The non-empty artifacts in pipeline order, each with its heading and .md file name.</summary>
+    public static List<ArtifactSection> ArtifactSections(IReadOnlyDictionary<ArtifactType, string> artifacts) =>
+        Enum.GetValues<ArtifactType>()
+            .Where(t => artifacts.TryGetValue(t, out var content) && !string.IsNullOrWhiteSpace(content))
+            .Select(t => new ArtifactSection(Heading(t), ArtifactFileName(t), artifacts[t]))
+            .ToList();
+
+    /// <summary>"source-code.md" for SourceCode.</summary>
+    public static string ArtifactFileName(ArtifactType type) =>
+        string.Join('-', Words(type).Select(w => w.ToLowerInvariant())) + ".md";
+
+    /// <summary>"Source Code" for SourceCode.</summary>
+    public static string Heading(ArtifactType type) => string.Join(' ', Words(type));
+
+    private static IEnumerable<string> Words(ArtifactType type) =>
+        Regex.Matches(type.ToString(), "[A-Z][a-z0-9]*").Select(m => m.Value);
+
+    private static async Task WriteFilesAsync(string root, IEnumerable<ProjectFile> files, CancellationToken ct)
+    {
+        foreach (var file in files)
+        {
+            var target = Path.GetFullPath(Path.Combine(root, file.Path));
+            if (!target.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                continue;
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            // CreateNew: a file something else put there in the meantime is an error, never overwritten
+            await using var stream = new FileStream(target, FileMode.CreateNew, FileAccess.Write);
+            await using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+            await writer.WriteAsync(file.Content.AsMemory(), ct);
         }
     }
 
@@ -151,7 +213,7 @@ public partial class ProjectWriter : IProjectWriter
         Message = $"⚠️ Could not write the project files: {reason}"
     };
 
-    /// <summary>Every file in the code artifacts, plus the design documents under docs/; empty when there is no code.</summary>
+    /// <summary>Every file in the code artifacts; empty when there is no code. The artifacts/ folder is left for the artifact files.</summary>
     public static List<ProjectFile> CollectFiles(IReadOnlyDictionary<ArtifactType, string> artifacts, string? requestedFolder)
     {
         var files = new Dictionary<string, ProjectFile>(StringComparer.OrdinalIgnoreCase);
@@ -161,17 +223,10 @@ public partial class ProjectWriter : IProjectWriter
             foreach (var file in ParseFiles(content))
             {
                 var path = RelativePath(file.Path, requestedFolder);
-                if (path is not null && (files.Count < MaxFiles || files.ContainsKey(path)))
+                if (path is null || path.StartsWith(ArtifactsFolder + "/", StringComparison.OrdinalIgnoreCase)) continue;
+                if (files.Count < MaxFiles || files.ContainsKey(path))
                     files[path] = file with { Path = path };
             }
-        }
-        if (files.Count == 0) return [];
-
-        foreach (var type in DocSources)
-        {
-            var path = $"docs/{type}.md";
-            if (artifacts.TryGetValue(type, out var content) && !string.IsNullOrWhiteSpace(content) && !files.ContainsKey(path))
-                files[path] = new ProjectFile(path, content);
         }
         return files.Values.ToList();
     }

@@ -62,7 +62,7 @@ public sealed class ProjectWriterTests : IDisposable
     // ── WriteAsync ─────────────────────────────────────────────────────────────
 
     [Fact]
-    public async Task WriteAsync_RequestedFolder_WritesCodeTestsAndDocs()
+    public async Task WriteAsync_RequestedFolder_WritesCodeAndTests()
     {
         var folder = Path.Combine(_temp, "Hello World");
 
@@ -70,13 +70,119 @@ public sealed class ProjectWriterTests : IDisposable
 
         result.Written.Should().BeTrue();
         result.Folder.Should().Be(folder);
+        result.LocalFolder.Should().Be(folder);
         result.RequestedFolder.Should().Be(folder);
         result.Files.Should().BeEquivalentTo(
-            "src/App/Program.cs", "src/App/App.csproj", "tests/App.Tests/ProgramTests.cs",
-            "docs/Requirements.md", "docs/Documentation.md");
-        result.Message.Should().Be($"📁 Wrote 5 files to {folder}");
+            "src/App/Program.cs", "src/App/App.csproj", "tests/App.Tests/ProgramTests.cs");
+        result.Message.Should().Be($"📁 Wrote 3 files to {folder}");
         File.ReadAllText(Path.Combine(folder, "src", "App", "Program.cs")).Should().Be("Console.WriteLine(\"Hello, World!\");\n");
-        File.ReadAllText(Path.Combine(folder, "docs", "Documentation.md")).Should().Be("# README");
+    }
+
+    // ── WriteArtifactsAsync ────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task WriteArtifactsAsync_SavesEachArtifactAsItsOwnMdFileWithAnIndexPage()
+    {
+        var folder = Path.Combine(_temp, "App");
+        var writer = Writer();
+        var artifacts = Artifacts();
+        artifacts[ArtifactType.VerificationReport] = "| id | status |";
+        var project = await writer.WriteAsync($"Hello World in {folder}", SessionId, artifacts);
+
+        var result = await writer.WriteArtifactsAsync($"Hello World in {folder}", project, artifacts);
+
+        result.Written.Should().BeTrue();
+        result.Folder.Should().Be(Path.Combine(folder, "artifacts"));
+        result.Files.Should().Equal(
+            "artifacts/requirements.md", "artifacts/source-code.md", "artifacts/test-results.md",
+            "artifacts/documentation.md", "artifacts/verification-report.md", "artifacts/index.html");
+        result.Message.Should().Be($"📄 Saved 5 artifacts as .md files in {Path.Combine(folder, "artifacts")}; open index.html there to browse them");
+        File.ReadAllText(Path.Combine(folder, "artifacts", "requirements.md")).Should().Be("# Requirements");
+        File.ReadAllText(Path.Combine(folder, "artifacts", "source-code.md")).Should().Be(Code);
+        var page = File.ReadAllText(Path.Combine(folder, "artifacts", "index.html"));
+        page.Should().Contain("\"file\":\"verification-report.md\"").And.Contain("\"heading\":\"Verification Report\"");
+    }
+
+    [Fact]
+    public async Task WriteArtifactsAsync_ProjectNotWritten_DoesNothing()
+    {
+        var result = await Writer().WriteArtifactsAsync("Hello", new ProjectWriteResult { Message = "no files" }, Artifacts());
+
+        result.Written.Should().BeFalse();
+        result.Message.Should().BeEmpty();
+        Directory.EnumerateFileSystemEntries(_temp).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task WriteArtifactsAsync_FileAlreadyThere_ReportsInsteadOfOverwriting()
+    {
+        var folder = Path.Combine(_temp, "App");
+        Directory.CreateDirectory(Path.Combine(folder, "artifacts"));
+        File.WriteAllText(Path.Combine(folder, "artifacts", "requirements.md"), "mine");
+        var project = new ProjectWriteResult { Written = true, Folder = folder, LocalFolder = folder };
+
+        var result = await Writer().WriteArtifactsAsync("Hello", project, Artifacts());
+
+        result.Written.Should().BeFalse();
+        result.Message.Should().StartWith("⚠️ Could not save the artifact files:");
+        File.ReadAllText(Path.Combine(folder, "artifacts", "requirements.md")).Should().Be("mine");
+    }
+
+    [Fact]
+    public void CollectFiles_LeavesTheArtifactsFolderToTheOrchestrator()
+    {
+        var artifacts = new Dictionary<ArtifactType, string>
+        {
+            [ArtifactType.SourceCode] = "### File: artifacts/requirements.md\n```\nmine\n```\n### File: src/A.cs\n```\nA\n```"
+        };
+
+        ProjectWriter.CollectFiles(artifacts, null).Select(f => f.Path).Should().Equal("src/A.cs");
+    }
+
+    [Theory]
+    [InlineData(ArtifactType.Requirements, "requirements.md", "Requirements")]
+    [InlineData(ArtifactType.SourceCode, "source-code.md", "Source Code")]
+    [InlineData(ArtifactType.DeploymentConfig, "deployment-config.md", "Deployment Config")]
+    [InlineData(ArtifactType.VerificationReport, "verification-report.md", "Verification Report")]
+    public void ArtifactFileNameAndHeading_FollowTheArtifactType(ArtifactType type, string file, string heading)
+    {
+        ProjectWriter.ArtifactFileName(type).Should().Be(file);
+        ProjectWriter.Heading(type).Should().Be(heading);
+    }
+
+    [Fact]
+    public void ArtifactSections_SkipsEmptyArtifactsAndKeepsPipelineOrder()
+    {
+        var sections = ProjectWriter.ArtifactSections(new Dictionary<ArtifactType, string>
+        {
+            [ArtifactType.Documentation] = "# Docs",
+            [ArtifactType.ReviewNotes] = "  ",
+            [ArtifactType.Requirements] = "# Req"
+        });
+
+        sections.Should().Equal(
+            new ArtifactSection("Requirements", "requirements.md", "# Req"),
+            new ArtifactSection("Documentation", "documentation.md", "# Docs"));
+    }
+
+    [Fact]
+    public void ArtifactPage_EscapesTheRequestAndKeepsArtifactTextInsideItsScript()
+    {
+        var page = ArtifactPage.Build("<b>Hello</b>\n  second   line",
+            [new ArtifactSection("Source Code", "source-code.md", "</script><script>alert(1)</script>")]);
+
+        page.Should().Contain("&lt;b&gt;Hello&lt;/b&gt; second line");
+        page.Should().NotContain("</script><script>alert(1)");
+        page.Should().Contain("\\u003C/script\\u003E");
+        page.Should().NotContain("__ARTIFACTS__").And.NotContain("__REQUEST__");
+    }
+
+    [Fact]
+    public void ArtifactPage_ShortensALongRequest()
+    {
+        var page = ArtifactPage.Build(new string('x', 300), []);
+
+        page.Should().Contain(new string('x', 200) + "…").And.NotContain(new string('x', 201));
     }
 
     [Fact]

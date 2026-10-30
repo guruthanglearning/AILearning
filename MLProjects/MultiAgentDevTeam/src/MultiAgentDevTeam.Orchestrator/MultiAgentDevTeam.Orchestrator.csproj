@@ -18,4 +18,8 @@
     <ProjectReference Include="..\Agents\MultiAgentDevTeam.VerifierAgent\MultiAgentDevTeam.VerifierAgent.csproj" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="8.1.1" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Template for the artifacts/index.html page written into each generated project -->
+    <EmbeddedResource Include="Services\ArtifactPage.html" LogicalName="MultiAgentDevTeam.Orchestrator.Services.ArtifactPage.html" />
+  </ItemGroup>
 </Project>

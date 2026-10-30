@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Generated Artifacts</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --surface: #ffffff; --text: #1f2328; --muted: #5f6670; --border: #d8dbe0;
+    --accent: #3b5bdb; --code-bg: #f0f1f3; --summary-hover: #f2f4f8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181c; --surface: #1f2227; --text: #e6e8eb; --muted: #9aa1ab; --border: #343840;
+      --accent: #8ea6ff; --code-bg: #2a2e35; --summary-hover: #262a31;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 960px; margin: 0 auto; padding: 32px 16px 64px; }
+  header h1 { margin: 0 0 4px; font-size: 26px; }
+  header p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+  .toolbar { display: flex; gap: 8px; margin: 20px 0 16px; flex-wrap: wrap; }
+  button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--border);
+           background: var(--surface); color: var(--text); cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  details { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; }
+  summary { display: flex; align-items: center; gap: 10px; padding: 12px 16px; cursor: pointer;
+            font-weight: 600; font-size: 17px; list-style: none; border-radius: 8px; }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: "▸"; color: var(--muted); transition: transform .15s; }
+  details[open] > summary::before { transform: rotate(90deg); }
+  summary:hover { background: var(--summary-hover); }
+  summary .file { margin-left: auto; font-weight: 400; font-size: 13px; color: var(--accent); }
+  .body { padding: 0 20px 16px; border-top: 1px solid var(--border); overflow-x: auto; }
+  .body pre { background: var(--code-bg); padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 13px; }
+  .body code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; }
+  .body :not(pre) > code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  .body table { border-collapse: collapse; margin: 12px 0; display: block; overflow-x: auto; }
+  .body th, .body td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; vertical-align: top; }
+  .body blockquote { margin: 12px 0; padding: 4px 14px; border-left: 3px solid var(--border); color: var(--muted); }
+  .body a { color: var(--accent); }
+  .empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Generated Artifacts</h1>
+    <p data-testid="request">__REQUEST__</p>
+  </header>
+  <div class="toolbar">
+    <button type="button" id="expand-all">Expand all</button>
+    <button type="button" id="collapse-all">Collapse all</button>
+  </div>
+  <div id="sections"></div>
+</main>
+<script id="artifacts-data" type="application/json">__ARTIFACTS__</script>
+<script>
+(function () {
+  var artifacts = JSON.parse(document.getElementById('artifacts-data').textContent);
+  var container = document.getElementById('sections');
+
+  function esc(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function safeUrl(url) {
+    return /^(https?:\/\/|#|\.{0,2}\/|[\w-]+(\.[\w-]+)*(\/|$|#|\?))/i.test(url) && !/^\s*javascript:/i.test(url);
+  }
+
+  function inline(text) {
+    var codes = [];
+    var s = esc(text).replace(/`([^`]+)`/g, function (_, c) { codes.push(c); return '\u0000' + (codes.length - 1) + '\u0000'; });
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (m, label, url) {
+      return safeUrl(url) ? '<a href="' + url + '">' + label + '</a>' : m;
+    });
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/__([^_]+)__/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
+    return s.replace(/\u0000(\d+)\u0000/g, function (_, i) { return '<code>' + codes[+i] + '</code>'; });
+  }
+
+  function cells(row) {
+    return row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(function (c) { return c.trim(); });
+  }
+
+  function render(md) {
+    var lines = md.replace(/\r\n?/g, '\n').split('\n');
+    var out = [], i = 0, para = [];
+    function flush() { if (para.length) { out.push('<p>' + inline(para.join(' ')) + '</p>'); para = []; } }
+
+    while (i < lines.length) {
+      var line = lines[i];
+      var fence = line.match(/^\s*(`{3,}|~{3,})\s*([\w+#.-]*)/);
+      if (fence) {
+        flush();
+        var body = [];
+        var close = new RegExp('^\\s*' + fence[1].charAt(0) + '{' + fence[1].length + ',}\\s*$');
+        for (i++; i < lines.length && !close.test(lines[i]); i++) body.push(lines[i]);
+        i++;
+        out.push('<pre><code' + (fence[2] ? ' class="language-' + esc(fence[2]) + '"' : '') + '>' + esc(body.join('\n')) + '</code></pre>');
+        continue;
+      }
+      var heading = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
+      if (heading) { flush(); var n = heading[1].length; out.push('<h' + n + '>' + inline(heading[2]) + '</h' + n + '>'); i++; continue; }
+      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flush(); out.push('<hr>'); i++; continue; }
+      if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1])) {
+        flush();
+        var head = cells(line), rows = [];
+        for (i += 2; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) rows.push(cells(lines[i]));
+        out.push('<table><thead><tr>' + head.map(function (c) { return '<th>' + inline(c) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+          rows.map(function (r) { return '<tr>' + r.map(function (c) { return '<td>' + inline(c) + '</td>'; }).join('') + '</tr>'; }).join('') +
+          '</tbody></table>');
+        continue;
+      }
+      if (/^\s*>/.test(line)) {
+        flush();
+        var quote = [];
+        for (; i < lines.length && /^\s*>/.test(lines[i]); i++) quote.push(lines[i].replace(/^\s*>\s?/, ''));
+        out.push('<blockquote>' + render(quote.join('\n')) + '</blockquote>');
+        continue;
+      }
+      var item = line.match(/^\s*([-*+]|\d+[.)])\s+(.*)$/);
+      if (item) {
+        flush();
+        var ordered = /\d/.test(item[1]), items = [];
+        for (; i < lines.length; i++) {
+          var m = lines[i].match(/^\s*([-*+]|\d+[.)])\s+(.*)$/);
+          if (m) items.push(m[2]);
+          else if (/^\s{2,}\S/.test(lines[i]) && items.length) items[items.length - 1] += ' ' + lines[i].trim();
+          else break;
+        }
+        var tag = ordered ? 'ol' : 'ul';
+        out.push('<' + tag + '>' + items.map(function (t) { return '<li>' + inline(t) + '</li>'; }).join('') + '</' + tag + '>');
+        continue;
+      }
+      if (/^\s*$/.test(line)) { flush(); i++; continue; }
+      para.push(line.trim());
+      i++;
+    }
+    flush();
+    return out.join('\n');
+  }
+
+  // Served over http the page reads the .md file itself; opened from disk, browsers block that,
+  // so it uses the copy embedded when the file was written
+  function load(artifact) {
+    if (location.protocol === 'file:' || !window.fetch) return Promise.resolve(artifact.markdown);
+    return fetch(artifact.file, { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.text() : artifact.markdown; })
+      .catch(function () { return artifact.markdown; });
+  }
+
+  artifacts.forEach(function (artifact) {
+    var details = document.createElement('details');
+    details.setAttribute('data-testid', 'artifact-section');
+    details.setAttribute('data-file', artifact.file);
+    details.innerHTML = '<summary><span>' + esc(artifact.heading) + '</span>' +
+      '<a class="file" href="' + esc(artifact.file) + '">' + esc(artifact.file) + '</a></summary>' +
+      '<div class="body" data-testid="artifact-body"></div>';
+    var body = details.querySelector('.body');
+    details.querySelector('a.file').addEventListener('click', function (e) { e.stopPropagation(); });
+    details.addEventListener('toggle', function () {
+      if (!details.open) { body.innerHTML = ''; return; }
+      load(artifact).then(function (md) {
+        if (details.open) body.innerHTML = md.trim() ? render(md) : '<p class="empty">This artifact is empty.</p>';
+      });
+    });
+    container.appendChild(details);
+  });
+
+  document.getElementById('expand-all').addEventListener('click', function () {
+    container.querySelectorAll('details').forEach(function (d) { d.open = true; });
+  });
+  document.getElementById('collapse-all').addEventListener('click', function () {
+    container.querySelectorAll('details').forEach(function (d) { d.open = false; });
+  });
+})();
+</script>
+</body>
+</html>

@@ -321,6 +321,15 @@ public class OrchestratorService : IOrchestratorService
                     output.RequestedFolder, output.Folder!, output.Files.Count);
             await ReportRequirementsAsync(requirements, log, progress, ct);
 
+            // Last, so the Verifier's report is saved with the other artifacts
+            if (_projectWriter is not null && output is { Written: true })
+            {
+                var saved = await _projectWriter.WriteArtifactsAsync(request.Requirement, output,
+                    store.All.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Content), ct);
+                if (saved.Message.Length > 0)
+                    await Report(log, progress, saved.Message, ct);
+            }
+
             stopwatch.Stop();
             _logger.LogInformation("=== Orchestrator completed session {SessionId} in {Duration}s ===",
                 store.SessionId, stopwatch.Elapsed.TotalSeconds);

@@ -404,6 +404,7 @@ Useful breakpoints, following one request from the UI down to the agents:
 | `Orchestrator/Services/OrchestratorService.cs` → `StreamAsync` | Pipeline phases, review loop, Verifier |
 | `Shared/Agents/BaseAgent.cs` → the `Messages.CreateStreaming` call | Every agent's Claude request and response |
 | `Orchestrator/Services/ProjectWriter.cs` → `WriteAsync` | Generated files written to disk |
+| `Orchestrator/Services/ProjectWriter.cs` → `WriteArtifactsAsync` | Artifact `.md` files and `artifacts/index.html` written to disk |
 
 If the Blazor UI can't reach the API, its error names the URL it tried, e.g. *Cannot connect to the Orchestrator API at http://localhost:5002. Start MultiAgentDevTeam.Orchestrator and check that http://localhost:5002/health responds.*
 
@@ -633,6 +634,8 @@ MultiAgentDevTeam/
 │   │
 │   ├── MultiAgentDevTeam.Orchestrator/    # ASP.NET Core API + pipeline
 │   │   ├── Services/OrchestratorService.cs# Full pipeline with feedback loops
+│   │   ├── Services/ProjectWriter.cs      # Writes the generated project and artifacts/ to disk
+│   │   ├── Services/ArtifactPage.cs       # Builds artifacts/index.html from ArtifactPage.html
 │   │   ├── Program.cs                     # DI, routing, Swagger
 │   │   └── appsettings.json
 │   │

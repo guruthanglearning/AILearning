@@ -7,6 +7,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\MultiAgentDevTeam.BlazorUI\MultiAgentDevTeam.BlazorUI.csproj" />
+    <!-- For the artifacts/index.html page the orchestrator writes into generated projects -->
+    <ProjectReference Include="..\..\src\MultiAgentDevTeam.Orchestrator\MultiAgentDevTeam.Orchestrator.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />

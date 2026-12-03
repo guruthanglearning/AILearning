@@ -92,6 +92,9 @@ public class OrchestratorRequirementTests
         writer.Setup(w => w.WriteAsync(It.IsAny<string>(), It.IsAny<Guid>(),
                 It.IsAny<IReadOnlyDictionary<ArtifactType, string>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(result);
+        writer.Setup(w => w.WriteArtifactsAsync(It.IsAny<string>(), It.IsAny<ProjectWriteResult>(),
+                It.IsAny<IReadOnlyDictionary<ArtifactType, string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ProjectWriteResult { Written = true, Message = @"📄 Saved 9 artifacts as .md files in D:\Temp\App\artifacts" });
         return writer;
     }
 
@@ -279,6 +282,34 @@ public class OrchestratorRequirementTests
         writer.Verify(w => w.WriteAsync(Request().Requirement, result.SessionId,
             It.Is<IReadOnlyDictionary<ArtifactType, string>>(a => a[ArtifactType.SourceCode] == CoveredCode),
             It.IsAny<CancellationToken>()));
+    }
+
+    [Fact]
+    public async Task RunAsync_ProjectWritten_SavesEveryArtifactIncludingTheVerifiersReportLast()
+    {
+        var writer = WrittenToApp();
+
+        var result = await Build(Agents(), writer.Object).RunAsync(Request());
+
+        writer.Verify(w => w.WriteArtifactsAsync(Request().Requirement,
+            It.Is<ProjectWriteResult>(p => p.Folder == @"D:\Temp\App"),
+            It.Is<IReadOnlyDictionary<ArtifactType, string>>(a =>
+                a.ContainsKey(ArtifactType.VerificationReport) && a.ContainsKey(ArtifactType.Requirements)),
+            It.IsAny<CancellationToken>()));
+        result.AgentLog.Should().Contain(@"📄 Saved 9 artifacts as .md files in D:\Temp\App\artifacts");
+        result.AgentLog.IndexOf(@"📄 Saved 9 artifacts as .md files in D:\Temp\App\artifacts")
+            .Should().BeGreaterThan(result.AgentLog.FindIndex(l => l.StartsWith("📋 Requirement check")));
+    }
+
+    [Fact]
+    public async Task RunAsync_ProjectNotWritten_SavesNoArtifactFiles()
+    {
+        var writer = Writer(new ProjectWriteResult { Message = "📁 The agents' output had no files to write" });
+
+        await Build(Agents(), writer.Object).RunAsync(Request());
+
+        writer.Verify(w => w.WriteArtifactsAsync(It.IsAny<string>(), It.IsAny<ProjectWriteResult>(),
+            It.IsAny<IReadOnlyDictionary<ArtifactType, string>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]

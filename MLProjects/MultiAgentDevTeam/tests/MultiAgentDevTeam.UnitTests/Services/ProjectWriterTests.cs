@@ -140,6 +140,19 @@ public sealed class ProjectWriterTests : IDisposable
     }
 
     [Theory]
+    [InlineData("artifacts")]
+    [InlineData("Artifacts")]
+    public void CollectFiles_SkipsAFileNamedLikeTheArtifactsFolder(string name)
+    {
+        var artifacts = new Dictionary<ArtifactType, string>
+        {
+            [ArtifactType.SourceCode] = $"### File: {name}\n```\nmine\n```\n### File: artifacts.txt\n```\nok\n```"
+        };
+
+        ProjectWriter.CollectFiles(artifacts, null).Select(f => f.Path).Should().Equal("artifacts.txt");
+    }
+
+    [Theory]
     [InlineData(ArtifactType.Requirements, "requirements.md", "Requirements")]
     [InlineData(ArtifactType.SourceCode, "source-code.md", "Source Code")]
     [InlineData(ArtifactType.DeploymentConfig, "deployment-config.md", "Deployment Config")]

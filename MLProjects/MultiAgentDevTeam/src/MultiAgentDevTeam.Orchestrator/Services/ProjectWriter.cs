@@ -223,13 +223,18 @@ public partial class ProjectWriter : IProjectWriter
             foreach (var file in ParseFiles(content))
             {
                 var path = RelativePath(file.Path, requestedFolder);
-                if (path is null || path.StartsWith(ArtifactsFolder + "/", StringComparison.OrdinalIgnoreCase)) continue;
+                if (path is null || IsInArtifactsFolder(path)) continue;
                 if (files.Count < MaxFiles || files.ContainsKey(path))
                     files[path] = file with { Path = path };
             }
         }
         return files.Values.ToList();
     }
+
+    // A file named "artifacts" itself would stop the artifacts/ folder from being created
+    private static bool IsInArtifactsFolder(string path) =>
+        path.Equals(ArtifactsFolder, StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith(ArtifactsFolder + "/", StringComparison.OrdinalIgnoreCase);
 
     [GeneratedRegex(@"^\#{2,4}[ \t]*File:[ \t]*(?<path>[^\r\n]+?)[ \t]*\r?\n(?:[ \t]*\r?\n)*(?<fence>`{3,}|~{3,})[^\r\n]*\r?\n(?<body>.*?)\r?\n\k<fence>[ \t]*\r?$",
         RegexOptions.Multiline | RegexOptions.Singleline)]

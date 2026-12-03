@@ -191,6 +191,16 @@ public sealed class ProjectWriterTests : IDisposable
     }
 
     [Fact]
+    public void ArtifactPage_LeavesPlaceholderNamesInTheRequestAndArtifactsAlone()
+    {
+        var page = ArtifactPage.Build("Explain __ARTIFACTS__",
+            [new ArtifactSection("Documentation", "documentation.md", "Mentions __REQUEST__")]);
+
+        page.Should().Contain("<p data-testid=\"request\">Explain __ARTIFACTS__</p>");
+        page.Should().Contain("\"markdown\":\"Mentions __REQUEST__\"");
+    }
+
+    [Fact]
     public void ArtifactPage_ShortensALongRequest()
     {
         var page = ArtifactPage.Build(new string('x', 300), []);

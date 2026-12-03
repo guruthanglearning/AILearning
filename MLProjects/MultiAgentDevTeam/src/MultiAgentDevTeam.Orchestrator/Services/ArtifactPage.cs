@@ -1,6 +1,7 @@
 using System.Net;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace MultiAgentDevTeam.Orchestrator.Services;
 
@@ -11,7 +12,7 @@ public record ArtifactSection(string Heading, string File, string Markdown);
 /// The artifacts/index.html page written into each generated project: one expandable section per artifact.
 /// Each section carries a copy of its .md file, because a page opened from disk can't read other files.
 /// </summary>
-public static class ArtifactPage
+public static partial class ArtifactPage
 {
     private static readonly Lazy<string> Template = new(() =>
     {
@@ -24,10 +25,16 @@ public static class ArtifactPage
     // The default encoder escapes <, > and &, so no artifact text can close the <script> it is embedded in
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
-    public static string Build(string requirement, IEnumerable<ArtifactSection> sections) =>
-        Template.Value
-            .Replace("__REQUEST__", WebUtility.HtmlEncode(Summary(requirement)))
-            .Replace("__ARTIFACTS__", JsonSerializer.Serialize(sections, Json));
+    // One pass, so a placeholder name inside the request or an artifact is never itself replaced
+    public static string Build(string requirement, IEnumerable<ArtifactSection> sections)
+    {
+        var request = WebUtility.HtmlEncode(Summary(requirement));
+        var data = JsonSerializer.Serialize(sections, Json);
+        return Placeholder().Replace(Template.Value, m => m.Value == "__REQUEST__" ? request : data);
+    }
+
+    [GeneratedRegex("__REQUEST__|__ARTIFACTS__")]
+    private static partial Regex Placeholder();
 
     // The request on one line; numbered steps often start with a bare "Perform the following."
     private static string Summary(string requirement)

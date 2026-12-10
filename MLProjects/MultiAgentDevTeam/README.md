@@ -354,9 +354,17 @@ Saved sessions live in the `docker_sessions` volume, so they survive rebuilds an
 
 Saved sessions live in the `sessions` PersistentVolumeClaim (`k8s/pvc.yaml`), so they survive pod restarts and redeploys. `-Down` deletes the namespace and the sessions with it.
 
-Access:
-- Swagger UI: http://localhost:30080
-- Health: http://localhost:30080/health
+Access, through Docker Desktop's ingress-nginx controller (`k8s/ingress.yaml`):
+- UI: http://app.multiagentdevteam.local
+- Swagger UI: http://api.multiagentdevteam.local
+- Health: http://api.multiagentdevteam.local/health
+
+The hostnames need two lines in `C:\Windows\System32\drivers\etc\hosts` (edit as Administrator), and the ingress-nginx controller installed in the cluster:
+```
+127.0.0.1   app.multiagentdevteam.local
+127.0.0.1   api.multiagentdevteam.local
+```
+The NodePorts keep working without them: UI http://localhost:30000, Swagger http://localhost:30080.
 
 Useful kubectl commands:
 ```bash
@@ -660,7 +668,10 @@ MultiAgentDevTeam/
 │   ├── configmap.yaml
 │   ├── pvc.yaml                           # Volume for saved sessions
 │   ├── deployment.yaml                    # Orchestrator deployment
-│   └── service.yaml                       # NodePort (localhost:30080)
+│   ├── service.yaml                       # NodePort (localhost:30080)
+│   ├── deployment-ui.yaml                 # UI deployment
+│   ├── service-ui.yaml                    # NodePort (localhost:30000)
+│   └── ingress.yaml                       # app./api.multiagentdevteam.local via ingress-nginx
 │
 ├── docker/
 │   ├── Dockerfile                         # Multi-stage .NET build

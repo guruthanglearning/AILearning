@@ -114,9 +114,11 @@ kubectl apply -f "$K8sDir\deployment.yaml"
 kubectl apply -f "$K8sDir\service.yaml"
 
 # Step 7: UI Deployment + Service
-Write-Host "`n[7/8] Applying UI Deployment and Service..." -ForegroundColor Yellow
+Write-Host "`n[7/8] Applying UI Deployment, Service and Ingress..." -ForegroundColor Yellow
 kubectl apply -f "$K8sDir\deployment-ui.yaml"
 kubectl apply -f "$K8sDir\service-ui.yaml"
+# app./api.multiagentdevteam.local through ingress-nginx; needs the hosts-file entries in k8s/ingress.yaml
+kubectl apply -f "$K8sDir\ingress.yaml"
 
 # Step 8: Restart pods and wait for readiness. Pods read the Secret and the :latest image
 # only at startup, so without a restart a rotated key or rebuilt image is never picked up.
@@ -140,9 +142,10 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "`n================================================" -ForegroundColor Green
 Write-Host "  Deployment complete!" -ForegroundColor Green
 Write-Host "================================================" -ForegroundColor Green
-Write-Host "  UI          : http://localhost:30000" -ForegroundColor Cyan
-Write-Host "  API (Swagger): http://localhost:30080" -ForegroundColor Cyan
-Write-Host "  Health      : http://localhost:30080/health" -ForegroundColor Cyan
+Write-Host "  UI          : http://app.multiagentdevteam.local  (or http://localhost:30000)" -ForegroundColor Cyan
+Write-Host "  API (Swagger): http://api.multiagentdevteam.local  (or http://localhost:30080)" -ForegroundColor Cyan
+Write-Host "  Health      : http://api.multiagentdevteam.local/health" -ForegroundColor Cyan
+Write-Host "  The hostnames need hosts-file entries; see k8s/ingress.yaml" -ForegroundColor Gray
 Write-Host "`nUseful commands:" -ForegroundColor Gray
 Write-Host "  kubectl get pods -n $Namespace" -ForegroundColor Gray
 Write-Host "  kubectl logs -f deployment/orchestrator -n $Namespace" -ForegroundColor Gray

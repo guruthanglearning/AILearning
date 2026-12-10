@@ -1,0 +1,38 @@
+# Hostnames for the UI and API through Docker Desktop's ingress-nginx controller (localhost:80).
+# Needs these lines in C:\Windows\System32\drivers\etc\hosts (edit as Administrator):
+#   127.0.0.1   app.multiagentdevteam.local
+#   127.0.0.1   api.multiagentdevteam.local
+# The NodePorts (localhost:30000 / localhost:30080) keep working alongside.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: multi-agent-dev-team-ingress
+  namespace: multi-agent-dev-team
+  annotations:
+    # A pipeline run streams progress (SSE) for many minutes; agent calls time out at 1800 s
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: app.multiagentdevteam.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ui-service
+                port:
+                  number: 80
+    - host: api.multiagentdevteam.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: orchestrator-service
+                port:
+                  number: 5000

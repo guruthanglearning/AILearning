@@ -55,7 +55,7 @@
       "Bash(npx playwright *)",
       "Bash(playwright --version)",
       "Bash(D:/Study/AILearning/shared_Environment/Scripts/pip.exe install *)",
-      "Bash(PGPASSWORD=rec psql *)",
+      "Bash(psql *)",
       "Bash(chmod +x D:/Study/AILearning/.git/hooks/pre-commit)",
       "Bash(gh api *)",
       "Bash(\"D:\\\\Study\\\\AILearning\\\\MLProjects\\\\StockRecommendationPlatform\\\\frontend\\\\node_modules\\\\.bin\\\\next.cmd\" build *)",

@@ -19,7 +19,17 @@
       "Bash(cd \"D:\\\\Study\\\\AILearning\\\\MLProjects\\\\MultiAgentDevTeam\\\\src\\\\MultiAgentDevTeam.UI\" && npx playwright install chromium --with-deps 2>&1 | tail -20)",
       "Bash(sleep 5 && curl -s http://localhost:5000/health 2>&1 || echo \"Orchestrator not ready yet\")",
       "Bash(cd \"D:\\\\Study\\\\AILearning\\\\MLProjects\\\\MultiAgentDevTeam\\\\src\\\\MultiAgentDevTeam.UI\" && npx playwright test --reporter=list 2>&1)",
-      "Bash(cd \"D:\\\\Study\\\\AILearning\\\\MLProjects\\\\MultiAgentDevTeam\\\\src\\\\MultiAgentDevTeam.UI\" && node -e \"\nconst { chromium } = require\\('playwright'\\);\n\\(async \\(\\) => {\n  const browser = await chromium.launch\\({ headless: false, args: ['--start-maximized'] }\\);\n  const page = await browser.newPage\\(\\);\n  await page.goto\\('http://localhost:3000'\\);\n  await page.waitForSelector\\('[data-testid=\\\\\"requirement-input\\\\\"]'\\);\n\n  // Fill requirement\n  await page.fill\\('[data-testid=\\\\\"requirement-input\\\\\"]', 'Build a REST API for a TODO app with user authentication, CRUD operations for tasks, JWT tokens, and SQLite storage using C# .NET 10'\\);\n\n  // Fill skip agents\n  await page.fill\\('[data-testid=\\\\\"skip-agents-input\\\\\"]', ''\\);\n\n  // Fill max loops\n  await page.fill\\('[data-testid=\\\\\"max-loops-input\\\\\"]', '2'\\);\n\n  console.log\\('Fields populated — browser window is open'\\);\n}\\)\\(\\);\n\" 2>&1)"
+      "Bash(cd \"D:\\\\Study\\\\AILearning\\\\MLProjects\\\\MultiAgentDevTeam\\\\src\\\\MultiAgentDevTeam.UI\" && node -e \"\nconst { chromium } = require\\('playwright'\\);\n\\(async \\(\\) => {\n  const browser = await chromium.launch\\({ headless: false, args: ['--start-maximized'] }\\);\n  const page = await browser.newPage\\(\\);\n  await page.goto\\('http://localhost:3000'\\);\n  await page.waitForSelector\\('[data-testid=\\\\\"requirement-input\\\\\"]'\\);\n\n  // Fill requirement\n  await page.fill\\('[data-testid=\\\\\"requirement-input\\\\\"]', 'Build a REST API for a TODO app with user authentication, CRUD operations for tasks, JWT tokens, and SQLite storage using C# .NET 10'\\);\n\n  // Fill skip agents\n  await page.fill\\('[data-testid=\\\\\"skip-agents-input\\\\\"]', ''\\);\n\n  // Fill max loops\n  await page.fill\\('[data-testid=\\\\\"max-loops-input\\\\\"]', '2'\\);\n\n  console.log\\('Fields populated — browser window is open'\\);\n}\\)\\(\\);\n\" 2>&1)",
+      "Bash(powershell -NoProfile -File scripts/deploy-docker.ps1)",
+      "Bash(powershell -NoProfile -File scripts/deploy-docker.ps1 *)",
+      "Bash(powershell -NoProfile -File scripts/deploy-k8s.ps1)",
+      "Bash(powershell -NoProfile -File scripts/deploy-k8s.ps1 *)",
+      "Bash(Get-ChildItem \"D:\\\\Study\\\\AILearning\\\\MLProjects\\\\MultiAgentDevTeam\")",
+      "Bash(dir D:\\\\Study\\\\AILearning\\\\MLProjects\\\\MultiAgentDevTeam *)",
+      "Bash(powershell -NoProfile -File MLProjects/MultiAgentDevTeam/scripts/deploy-docker.ps1)",
+      "Bash(powershell -NoProfile -File MLProjects/MultiAgentDevTeam/scripts/deploy-docker.ps1 *)",
+      "Bash(powershell -NoProfile -File MLProjects/MultiAgentDevTeam/scripts/deploy-k8s.ps1)",
+      "Bash(powershell -NoProfile -File MLProjects/MultiAgentDevTeam/scripts/deploy-k8s.ps1 *)"
     ]
   }
 }

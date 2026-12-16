@@ -308,7 +308,7 @@ It decodes the result and strips the prompt, so for a non-empty prompt only the 
 | `monitoring.log_directory` | `MonitoringConfig.LogDirectory` | `logs` | Created at training start |
 | `monitoring.enable_tensorboard` | `EnableTensorBoard` | false | *Not used yet* |
 
-"Default" is the C# property default, which applies when a key is omitted. `config.json` overrides several of them: for example `max_iters` is 5000 in the file and 2000 by default. An integration test loads `config.json` through `TrainingConfig` with unmapped keys disallowed and compares every value, so a renamed key fails `dotnet test`. `dotnet build` alone doesn't catch it.
+"Default" is the C# property default, which applies when a key is omitted. `config.json` overrides several of them: for example `max_iters` is 5000 in the file and 2000 by default. An integration test loads `config.json` through `TrainingConfig` with unmapped keys disallowed, so any key in the file that no property maps to fails `dotnet test`. It also compares every `model` and `dataset` value, plus `batch_size`, `learning_rate` and `max_iters`, with the raw JSON. `dotnet build` alone doesn't catch it.
 
 ---
 
@@ -488,7 +488,7 @@ The API `Dockerfile` is a multi-stage build: `sdk:8.0` restore/build → publish
 | Suite | Count | What it covers |
 |---|---|---|
 | `NanoGpt.Tests.Unit` | 12 | Character encode/decode round-trips, vocabulary construction, configuration bounds, 90/10 split arithmetic, perplexity = exp(loss). These test the logic with local helpers and don't call the `NanoGpt.Core` classes yet. |
-| `NanoGpt.Tests.Integration` | 11 | In-process API through `WebApplicationFactory<Program>`: `/health`, model status, generation (valid, `""` → 200, `null` → 400), training status, metrics, training start, the **OpenAPI schema** (`prompt` required and non-null), the data file when present, and **`config.json` ↔ `TrainingConfig`** (unmapped keys disallowed, every value compared) |
+| `NanoGpt.Tests.Integration` | 11 | In-process API through `WebApplicationFactory<Program>`: `/health`, model status, generation (valid, `""` → 200, `null` → 400), training status, metrics, training start, the **OpenAPI schema** (`prompt` required and non-null), the data file when present, and **`config.json` ↔ `TrainingConfig`** (unmapped keys disallowed; model, dataset and key optimization values compared) |
 | `TorchSharpInspector.Tests` | 9 | `HomeController` actions, `SystemDiagnosticsService`, diagnostics model construction, basic sanity checks |
 
 ```powershell
@@ -506,6 +506,7 @@ docker run --rm -v "${PWD}:/src:ro" mcr.microsoft.com/dotnet/sdk:8.0 bash -c "cp
 
 ```powershell
 .\scripts\download_data.ps1      # optional: include the corpus in the API image
+dotnet restore TorchSharpInspector; dotnet restore TorchSharpInspector.Tests   # once per fresh checkout (known issue 12)
 .\deploy.ps1                      # check prerequisites → restore → build → test → compose build → compose up → wait for health
 .\deploy.ps1 -SkipTests           # faster redeploy
 .\deploy.ps1 -SkipBuild           # skip .NET restore/build/tests (Docker images are still rebuilt with --no-cache)
@@ -567,6 +568,7 @@ docker compose down               # add -v to also delete the Grafana volume
 | 9 | Unit tests don't call `NanoGpt.Core` classes | Model, trainer and data classes have no direct unit coverage |
 | 10 | `deploy.sh` runs with `set -e`, and its health-wait loop increments with `((attempt++))`, which returns a failing status when `attempt` is 0 | `deploy.sh` exits on the first unsuccessful health-wait iteration instead of retrying |
 | 11 | `NanoGptTrainer.TrainAsync` doesn't dispose the `loss` and `logits` returned by `ForwardWithLoss`, and `EvaluateLoss` disposes `loss` but not `logits`. Neither disposes the CPU batch tensors from `GetBatch` (only their `.to(device)` copies are in `using`). | Native tensor memory per step is freed only when the GC finalizes the tensors, so memory use can grow during long runs |
+| 12 | `deploy.ps1` and `deploy.sh` run `dotnet restore` at the project root, which restores only `NanoGpt.sln`, then build `TorchSharpInspector` with `--no-restore` | On a fresh checkout the deploy fails at the inspector build unless `TorchSharpInspector` (and its tests) were restored first |
 
 **Roadmap**
 1. Replace the linear blocks with real transformer blocks: causal multi-head self-attention, MLP, residual connections, pre-LayerNorm and dropout.
@@ -578,4 +580,5 @@ docker compose down               # add -v to also delete the Grafana volume
 7. Add unit tests that exercise `CharacterVocabulary`, `TextDataSource`, `NanoGptLanguageModel` and `NanoGptTrainer` directly.
 8. Fix the `deploy.sh` health-wait loop (for example `attempt=$((attempt + 1))`), and add a `-SkipImageBuild` option for redeploying existing images.
 9. Wrap each training and evaluation step in `torch.NewDisposeScope()` (or dispose `loss`, `logits` and the batch tensors explicitly).
-10. Add a CI workflow (build + test on push).
+10. Restore `TorchSharpInspector` and its tests in the deploy scripts (or add both to `NanoGpt.sln`).
+11. Add a CI workflow (build + test on push).

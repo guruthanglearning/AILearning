@@ -481,7 +481,7 @@ VS Code: `.vscode/tasks.json` has a **Launch NanoGPT Dashboard** task.
 .\build.ps1 -Deploy            # also docker build + docker-compose up -d
 ```
 
-The API `Dockerfile` is a multi-stage build: `sdk:8.0` restore/build → publish → `aspnet:8.0` runtime image. It copies `data/` and `config.json` into the image, so **run `scripts/download_data.ps1` before building it**.
+The API `Dockerfile` is a multi-stage build: `sdk:8.0` restore/build → publish → `aspnet:8.0` runtime image. It copies `data/` and `config.json` into the image. On a fresh checkout `data/` holds only `.gitkeep`, which is enough for the build and for the API's current endpoints. Run `scripts/download_data.ps1` first only if you want the corpus inside the image.
 
 ### 14.4 Testing
 
@@ -505,7 +505,7 @@ docker run --rm -v "${PWD}:/src:ro" mcr.microsoft.com/dotnet/sdk:8.0 bash -c "cp
 ### 14.5 Deployment
 
 ```powershell
-.\scripts\download_data.ps1      # required before the first image build
+.\scripts\download_data.ps1      # optional: include the corpus in the API image
 .\deploy.ps1                      # check prerequisites → restore → build → test → compose build → compose up → wait for health
 .\deploy.ps1 -SkipTests           # faster redeploy
 .\deploy.ps1 -SkipBuild           # skip .NET restore/build/tests (Docker images are still rebuilt with --no-cache)

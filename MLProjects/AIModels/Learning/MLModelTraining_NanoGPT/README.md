@@ -539,7 +539,7 @@ bash ./deploy.sh                  # Linux/macOS equivalent (--skip-tests, --skip
 |---|---|
 | http://localhost:8080/swagger | NanoGPT API |
 | http://localhost:5169 | Dashboard (the host `dotnet run` above; the container doesn't start yet) |
-| http://localhost:8082 | TorchSharp Inspector (the container doesn't build yet; run it on the host, see §14.2) |
+| http://localhost:8082 | TorchSharp Inspector container (doesn't build yet). Run on the host instead (§14.2), where it listens on `http://localhost:5000` by default. |
 | http://localhost:9090 | Prometheus |
 | http://localhost:3001 | Grafana (reachable from this machine only) |
 
@@ -595,5 +595,5 @@ bash ./deploy.sh                  # Linux/macOS equivalent (--skip-tests, --skip
 8. Fix the `deploy.sh` health-wait loop (for example `attempt=$((attempt + 1))`), and add a `-SkipImageBuild` option for redeploying existing images.
 9. Wrap each training and evaluation step in `torch.NewDisposeScope()` (or dispose `loss`, `logits` and the batch tensors explicitly).
 10. Restore and build `TorchSharpInspector` and its tests in the deploy scripts (or add both to `NanoGpt.sln`), and gate `deploy.sh`'s inspector test on `--skip-tests`.
-11. Build the inspector image from the project root (context `.`, `dockerfile: TorchSharpInspector/Dockerfile`) or drop its unused `NanoGpt.Core` copy.
+11. Fix the inspector image: drop the two `NanoGpt.Core` `COPY` lines (the project doesn't reference it), or build from the project root and update every `COPY` path in its Dockerfile to match.
 12. Add a CI workflow (build + test on push).

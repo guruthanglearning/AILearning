@@ -104,14 +104,18 @@ def _cache_set(key: str, value: Any) -> None:
 # exists it is always served immediately; an expired one triggers one background
 # rebuild that swaps in the fresh result. Only a process with no result at all
 # (first request before the startup warm-up finishes) waits for the build.
+#
+# Every build runs as its own task, one per cache key, that requests only await
+# through asyncio.shield(): a client disconnecting can't cancel a build halfway and
+# release the build lock while its run_in_executor yfinance calls are still running.
 _SCREENER_REFRESH_RETRY_SECS = 60   # after a refresh FAILS, don't start another for this long
-# A background rebuild only replaces the current result if it has prices for at least
-# this share of the stocks the current result has. yfinance failures come back as
-# symbol-only rows (not exceptions), so a Yahoo outage would otherwise "succeed" and
-# swap a good result for an empty one.
+# A background rebuild only replaces the current result if it keeps at least this
+# share of both the priced and the scored stocks the current result has. yfinance
+# failures come back as symbol-only rows or a missing history frame (not exceptions),
+# so a Yahoo outage would otherwise "succeed" and swap a good result for a hollow one.
 _SCREENER_MIN_COVERAGE_RATIO = 0.8
 _SCREENER_LAST_REFRESH_FAILURE: dict[str, float] = {}
-_SCREENER_REFRESH_IN_FLIGHT: set[str] = set()
+_SCREENER_BUILD_TASKS: dict[str, asyncio.Task] = {}
 _SCREENER_BACKGROUND_TASKS: set[asyncio.Task] = set()
 
 
@@ -129,73 +133,93 @@ async def _screener_cache_get_or_build(
 ) -> dict:
     entry = _TTL_CACHE.get(cache_key)
     if entry is not None:
-        if time.monotonic() - entry[0] >= ttl:
-            _schedule_screener_refresh(cache_key, lock, build, ttl)
+        if time.monotonic() - entry[0] >= ttl and cache_key not in _SCREENER_BUILD_TASKS:
+            failed_at = _SCREENER_LAST_REFRESH_FAILURE.get(cache_key)
+            if failed_at is None or time.monotonic() - failed_at >= _SCREENER_REFRESH_RETRY_SECS:
+                _start_screener_build(cache_key, lock, build, ttl)
         return entry[1]
+    return await asyncio.shield(_start_screener_build(cache_key, lock, build, ttl))
+
+
+def _start_screener_build(
+    cache_key: str,
+    lock: asyncio.Lock,
+    build: Callable[[], Awaitable[dict]],
+    ttl: float,
+) -> asyncio.Task:
+    """Return the key's running build task, starting one if there is none."""
+    task = _SCREENER_BUILD_TASKS.get(cache_key)
+    if task is not None:
+        return task
+    task = asyncio.create_task(_run_screener_build(cache_key, lock, build, ttl))
+    _SCREENER_BUILD_TASKS[cache_key] = task
+
+    def _done(t: asyncio.Task) -> None:
+        # A done-callback, not a finally in the coroutine: it also runs when the task
+        # is cancelled before its first step, so the key can't stay marked in flight.
+        if _SCREENER_BUILD_TASKS.get(cache_key) is t:
+            del _SCREENER_BUILD_TASKS[cache_key]
+        if not t.cancelled():
+            t.exception()  # mark retrieved: a failed cold build with no waiter left isn't "never retrieved"
+
+    task.add_done_callback(_done)
+    _track_background_task(task)
+    return task
+
+
+def _screener_coverage(value: dict) -> tuple[int, int]:
+    """(stocks with a price, stocks with a score) in a screener cache entry. The score
+    needs history (momentum) or fundamentals (value), so it catches a rebuild that
+    still has prices but lost the data the ranking is made from."""
+    priced = scored = 0
+    for _sector, rows, _etf in value.get("rows") or []:
+        for row in rows:
+            if getattr(row, "close_price", None) is not None:
+                priced += 1
+            score = getattr(row, "momentum_score", None)
+            if score is None:
+                score = getattr(row, "value_score", None)
+            if score is not None:
+                scored += 1
+    return priced, scored
+
+
+async def _run_screener_build(
+    cache_key: str,
+    lock: asyncio.Lock,
+    build: Callable[[], Awaitable[dict]],
+    ttl: float,
+) -> dict:
     async with lock:
         entry = _TTL_CACHE.get(cache_key)
+        if entry is not None and time.monotonic() - entry[0] < ttl:
+            return entry[1]  # refreshed by someone else while we waited for the lock
+        try:
+            value = await build()
+        except Exception as exc:
+            if entry is None:
+                raise  # cold build: nothing to fall back to, the request gets the error
+            _SCREENER_LAST_REFRESH_FAILURE[cache_key] = time.monotonic()
+            log.warning("screener_refresh_failed", cache_key=cache_key, error=str(exc))
+            return entry[1]  # keep serving the stale entry
         if entry is not None:
-            return entry[1]
-        value = await build()
+            old_priced, old_scored = _screener_coverage(entry[1])
+            new_priced, new_scored = _screener_coverage(value)
+            if (
+                new_priced < old_priced * _SCREENER_MIN_COVERAGE_RATIO
+                or new_scored < old_scored * _SCREENER_MIN_COVERAGE_RATIO
+            ):
+                _SCREENER_LAST_REFRESH_FAILURE[cache_key] = time.monotonic()
+                log.warning(
+                    "screener_refresh_degraded",
+                    cache_key=cache_key,
+                    old_priced=old_priced, new_priced=new_priced,
+                    old_scored=old_scored, new_scored=new_scored,
+                )
+                return entry[1]  # keep the better stale entry
+        _SCREENER_LAST_REFRESH_FAILURE.pop(cache_key, None)
         _cache_set(cache_key, value)
         return value
-
-
-def _schedule_screener_refresh(
-    cache_key: str,
-    lock: asyncio.Lock,
-    build: Callable[[], Awaitable[dict]],
-    ttl: float,
-) -> None:
-    if cache_key in _SCREENER_REFRESH_IN_FLIGHT:
-        return  # one refresh per key at a time; it may be queued behind the build lock
-    failed_at = _SCREENER_LAST_REFRESH_FAILURE.get(cache_key)
-    if failed_at is not None and time.monotonic() - failed_at < _SCREENER_REFRESH_RETRY_SECS:
-        return  # don't re-hammer Yahoo on every request while rebuilds keep failing
-    _SCREENER_REFRESH_IN_FLIGHT.add(cache_key)
-    _track_background_task(asyncio.create_task(_refresh_screener(cache_key, lock, build, ttl)))
-
-
-def _screener_coverage(value: dict) -> int:
-    """How many stocks in a screener cache entry have a price."""
-    return sum(
-        1
-        for _sector, rows, _etf in value.get("rows") or []
-        for row in rows
-        if getattr(row, "close_price", None) is not None
-    )
-
-
-async def _refresh_screener(
-    cache_key: str,
-    lock: asyncio.Lock,
-    build: Callable[[], Awaitable[dict]],
-    ttl: float,
-) -> None:
-    try:
-        async with lock:
-            entry = _TTL_CACHE.get(cache_key)
-            if entry is not None and time.monotonic() - entry[0] < ttl:
-                return  # someone else refreshed it while we waited for the lock
-            try:
-                value = await build()
-            except Exception as exc:
-                _SCREENER_LAST_REFRESH_FAILURE[cache_key] = time.monotonic()
-                log.warning("screener_refresh_failed", cache_key=cache_key, error=str(exc))
-                return  # keep serving the stale entry
-            if entry is not None:
-                old_cov, new_cov = _screener_coverage(entry[1]), _screener_coverage(value)
-                if new_cov < old_cov * _SCREENER_MIN_COVERAGE_RATIO:
-                    _SCREENER_LAST_REFRESH_FAILURE[cache_key] = time.monotonic()
-                    log.warning(
-                        "screener_refresh_degraded",
-                        cache_key=cache_key, old_priced=old_cov, new_priced=new_cov,
-                    )
-                    return  # keep the better stale entry
-            _SCREENER_LAST_REFRESH_FAILURE.pop(cache_key, None)
-            _cache_set(cache_key, value)
-    finally:
-        _SCREENER_REFRESH_IN_FLIGHT.discard(cache_key)
 
 
 async def _warm_screener_caches() -> None:

@@ -9,10 +9,12 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
+
 import app.main as main_module
 from app.main import (
+    _SCREENER_BUILD_TASKS,
     _SCREENER_LAST_REFRESH_FAILURE,
-    _SCREENER_REFRESH_IN_FLIGHT,
     _TTL_CACHE,
     _screener_cache_get_or_build,
 )
@@ -142,7 +144,7 @@ def test_retry_delay_counts_from_the_failure_not_the_start(monkeypatch):
         assert _SCREENER_LAST_REFRESH_FAILURE[KEY] == clock["now"]
         clock["now"] += 30  # 30 s after the failure: still inside the window
         await _screener_cache_get_or_build(KEY, lock, slow_failing_build)
-        return list(_SCREENER_REFRESH_IN_FLIGHT), len(main_module._SCREENER_BACKGROUND_TASKS)
+        return list(_SCREENER_BUILD_TASKS), len(main_module._SCREENER_BACKGROUND_TASKS)
 
     in_flight, tasks = asyncio.run(run())
     assert in_flight == [] and tasks == 0
@@ -157,18 +159,23 @@ def test_only_one_refresh_in_flight_per_key():
         async with lock:  # another build holds the lock: refresh is queued, not dropped
             for _ in range(5):
                 assert await _screener_cache_get_or_build(KEY, lock, build) == {"stale": True}
-            assert _SCREENER_REFRESH_IN_FLIGHT == {KEY}
+            assert set(_SCREENER_BUILD_TASKS) == {KEY}
         await _drain_background_tasks()
         return await _screener_cache_get_or_build(KEY, lock, build)
 
     assert asyncio.run(run()) == {"fresh": True}
     assert build.calls == 1
-    assert _SCREENER_REFRESH_IN_FLIGHT == set()
+    assert _SCREENER_BUILD_TASKS == {}
 
 
-def _rows(priced: int, total: int = 10) -> dict:
+def _rows(priced: int, total: int = 10, scored: int | None = None) -> dict:
+    scored = priced if scored is None else scored
     stocks = [
-        MomentumStockRow(symbol=f"S{i}", close_price=(100.0 if i < priced else None))
+        MomentumStockRow(
+            symbol=f"S{i}",
+            close_price=(100.0 if i < priced else None),
+            momentum_score=(50.0 if i < scored else None),
+        )
         for i in range(total)
     ]
     return {"rows": [("Technology", stocks, {})], "fetched_at": None}
@@ -205,6 +212,78 @@ def test_refresh_with_comparable_coverage_replaces_the_entry():
     asyncio.run(run())
     assert _TTL_CACHE[KEY][1] is fresh
     assert KEY not in _SCREENER_LAST_REFRESH_FAILURE
+
+
+def test_refresh_that_keeps_prices_but_loses_scores_is_rejected():
+    """A failed history download (momentum) or fundamentals-less .info (value) keeps
+    prices but drops the scores — still a degraded rebuild."""
+    good = _rows(priced=10, scored=10)
+    build = _Builder(results=[_rows(priced=10, scored=2)])
+    _make_stale(KEY, good)
+
+    async def run():
+        lock = asyncio.Lock()
+        await _screener_cache_get_or_build(KEY, lock, build)
+        await _drain_background_tasks()
+
+    asyncio.run(run())
+    assert _TTL_CACHE[KEY][1] is good
+    assert KEY in _SCREENER_LAST_REFRESH_FAILURE
+
+
+def test_cancelled_request_does_not_cancel_the_build_or_release_the_lock():
+    """A client disconnecting mid-build must not cancel the build: its executor work
+    would keep running after the lock is released, overlapping the next build."""
+    gate = {}
+
+    async def build() -> dict:
+        await gate["release"].wait()
+        return {"built": True}
+
+    async def run():
+        gate["release"] = asyncio.Event()
+        lock = asyncio.Lock()
+        request = asyncio.create_task(_screener_cache_get_or_build(KEY, lock, build))
+        await asyncio.sleep(0.01)
+        assert lock.locked()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        assert request.cancelled()
+        assert lock.locked()  # the build still owns the lock
+        gate["release"].set()
+        await _drain_background_tasks()
+        return lock.locked()
+
+    assert asyncio.run(run()) is False
+    assert _TTL_CACHE[KEY][1] == {"built": True}
+
+
+def test_build_cancelled_before_it_starts_does_not_leak_its_key():
+    build = _Builder()
+    _make_stale(KEY, {"stale": True})
+
+    async def run():
+        lock = asyncio.Lock()
+        await _screener_cache_get_or_build(KEY, lock, build)  # schedules a refresh
+        task = _SCREENER_BUILD_TASKS[KEY]
+        task.cancel()  # e.g. shutdown, before the task ever ran
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    assert build.calls == 0
+    assert _SCREENER_BUILD_TASKS == {}
+
+
+def test_cold_build_failure_reaches_the_request():
+    build = _Builder(fail=True)
+
+    async def run():
+        await _screener_cache_get_or_build(KEY, asyncio.Lock(), build)
+
+    with pytest.raises(RuntimeError, match="yahoo down"):
+        asyncio.run(run())
+    assert KEY not in _TTL_CACHE
+    assert _SCREENER_BUILD_TASKS == {}
 
 
 def test_momentum_and_value_builds_share_one_lock():

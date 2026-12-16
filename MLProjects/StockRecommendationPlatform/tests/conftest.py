@@ -22,11 +22,11 @@ def clear_ttl_cache():
     between tests so one test's mocked response can't leak into another via the cache."""
     main_module._TTL_CACHE.clear()
     main_module._SCREENER_LAST_REFRESH_FAILURE.clear()
-    main_module._SCREENER_REFRESH_IN_FLIGHT.clear()
+    main_module._SCREENER_BUILD_TASKS.clear()
     yield
     main_module._TTL_CACHE.clear()
     main_module._SCREENER_LAST_REFRESH_FAILURE.clear()
-    main_module._SCREENER_REFRESH_IN_FLIGHT.clear()
+    main_module._SCREENER_BUILD_TASKS.clear()
 
 
 def _build_claude_verdict(

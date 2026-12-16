@@ -431,26 +431,46 @@ Enable detailed logging for troubleshooting:
 ### Custom Model Training
 1. **Prepare your dataset**:
    - Format as plain text file
-   - Place in `data/` directory
-   - Update configuration
+   - Place in `data/` directory (one training file and one validation file)
+   - Point `dataset.training_file` / `dataset.validation_file` in `config.json` at them
 
-2. **Modify training parameters**:
+2. **Modify training parameters** in `config.json`. Keys are snake_case and map onto `NanoGpt.Core.Configuration.TrainingConfig`; see the README's *Configuration Reference* for every key and its default:
    ```json
    {
-     "ModelConfig": {
-       "VocabSize": 65,
-       "ContextLength": 256,
-       "EmbeddingDim": 384,
-       "NumHeads": 6,
-       "NumLayers": 6
+     "model": {
+       "vocab_size": 256,
+       "block_size": 256,
+       "embedding_dim": 384,
+       "num_layers": 6,
+       "num_heads": 6,
+       "dropout": 0.2
      },
-     "TrainingConfig": {
-       "BatchSize": 64,
-       "LearningRate": 3e-4,
-       "MaxIterations": 5000
+     "optimization": {
+       "batch_size": 64,
+       "learning_rate": 3e-4,
+       "max_iters": 5000,
+       "eval_interval": 500,
+       "eval_iters": 200,
+       "weight_decay": 0.1,
+       "gradient_clip": 1.0
+     },
+     "dataset": {
+       "training_file": "data/shakespeare_train.txt",
+       "validation_file": "data/shakespeare_val.txt"
+     },
+     "checkpointing": {
+       "output_directory": "checkpoints",
+       "save_interval": 1000
+     },
+     "monitoring": {
+       "log_directory": "logs",
+       "enable_tensorboard": false
      }
    }
    ```
+   - `vocab_size` is replaced at training time by the number of distinct characters in your corpus.
+   - `num_heads`, `dropout` and `enable_tensorboard` are read but not used by the current model.
+   - `dataset.training_file` and `dataset.validation_file` are required. An unknown or misspelled key fails the `Should_Handle_Configuration_Loading` integration test.
 
 3. **Start training**:
    ```bash

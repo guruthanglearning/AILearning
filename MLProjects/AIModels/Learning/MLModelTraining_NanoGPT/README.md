@@ -16,15 +16,22 @@ The source code was restored to `main` from the `copilot/vscode1759508553908` br
 
 | Check | Result |
 |---|---|
-| `dotnet build NanoGpt.sln` (all projects target `net8.0`, TorchSharp-cpu 0.105.1) | Builds, 0 errors, 1 xUnit analyzer warning |
+| `dotnet build NanoGpt.sln` (all projects target `net8.0`, TorchSharp-cpu 0.105.1) | Builds, 0 errors, 0 warnings |
 | `NanoGpt.Tests.Unit` | 12/12 passing |
 | `TorchSharpInspector.Tests` (separate project, not in `NanoGpt.sln`) | 9/9 passing |
-| `NanoGpt.Tests.Integration` | **3/10 passing — 7 known failures** |
+| `NanoGpt.Tests.Integration` | 11/11 passing |
 
-The 7 integration failures pre-date the restore:
-- **5 API tests** (model status, generate, training status, metrics, training start) expect PascalCase JSON properties (e.g. `"Status"`), but the minimal API returns camelCase (ASP.NET Core's default).
-- **`Generate_Endpoint_Should_Handle_Invalid_Prompts(prompt: null)`**: `/api/generate` calls `request.Prompt.ToUpper()` without a null check, catches the exception and returns 500. The test accepts only success or 400.
-- **`Should_Handle_Configuration_Loading`** expects `ModelConfig`/`TrainingConfig` keys, but `config.json` uses `model`/`optimization`.
+**API contract notes** (both checked by the integration tests):
+- Responses use **camelCase** JSON (`status`, `generatedText`, `trainingLoss`, …), ASP.NET Core's default. The Dashboard reads responses with `JsonNamingPolicy.CamelCase`.
+- `POST /api/generate` requires `prompt`: the OpenAPI schema (`/swagger/v1/swagger.json`) lists it as required and non-nullable, and the endpoint returns **400** if it's `null`. An empty string `""` returns 200 with a generic continuation. The Dashboard sends `""` when the prompt box is left empty.
+
+`config.json` is required by the tests. It is loaded through `NanoGpt.Core.Configuration.TrainingConfig`, the same type the API and trainer use, with `JsonUnmappedMemberHandling.Disallow`, and the model, optimization and dataset values are compared with the raw JSON. A key renamed on either side fails the test, even where the property's default happens to equal the file's value.
+
+If tests are skipped with *"An Application Control policy has blocked this file"*, Windows Smart App Control has blocked a freshly built DLL. This is a machine policy, not a test failure. Run them in a Linux SDK container instead:
+
+```powershell
+docker run --rm -v "${PWD}:/src:ro" mcr.microsoft.com/dotnet/sdk:8.0 bash -c "cp -r /src /work && cd /work && find . -type d \( -name bin -o -name obj \) -prune -exec rm -r {} + ; dotnet test NanoGpt.sln"
+```
 
 The coverage and "production-ready" figures further down are from the original write-up and have not been re-verified.
 

@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using NanoGpt.Core.Configuration;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Xunit;
@@ -41,7 +42,7 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<Program>>
         var content = await response.Content.ReadAsStringAsync();
         var statusResponse = JsonSerializer.Deserialize<JsonElement>(content);
         
-        Assert.True(statusResponse.TryGetProperty("Status", out var status));
+        Assert.True(statusResponse.TryGetProperty("status", out var status));
         Assert.Equal("Ready", status.GetString());
     }
 
@@ -65,7 +66,7 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<Program>>
         var content = await response.Content.ReadAsStringAsync();
         var generateResponse = JsonSerializer.Deserialize<JsonElement>(content);
         
-        Assert.True(generateResponse.TryGetProperty("GeneratedText", out var generatedText));
+        Assert.True(generateResponse.TryGetProperty("generatedText", out var generatedText));
         Assert.False(string.IsNullOrEmpty(generatedText.GetString()));
     }
 
@@ -81,8 +82,8 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<Program>>
         var content = await response.Content.ReadAsStringAsync();
         var trainingResponse = JsonSerializer.Deserialize<JsonElement>(content);
         
-        Assert.True(trainingResponse.TryGetProperty("Status", out var status));
-        Assert.True(trainingResponse.TryGetProperty("Loss", out var loss));
+        Assert.True(trainingResponse.TryGetProperty("status", out var status));
+        Assert.True(trainingResponse.TryGetProperty("loss", out var loss));
         Assert.True(loss.GetDouble() > 0);
     }
 
@@ -98,9 +99,9 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<Program>>
         var content = await response.Content.ReadAsStringAsync();
         var metricsResponse = JsonSerializer.Deserialize<JsonElement>(content);
         
-        Assert.True(metricsResponse.TryGetProperty("TrainingLoss", out var trainingLoss));
-        Assert.True(metricsResponse.TryGetProperty("ValidationLoss", out var validationLoss));
-        Assert.True(metricsResponse.TryGetProperty("Perplexity", out var perplexity));
+        Assert.True(metricsResponse.TryGetProperty("trainingLoss", out var trainingLoss));
+        Assert.True(metricsResponse.TryGetProperty("validationLoss", out var validationLoss));
+        Assert.True(metricsResponse.TryGetProperty("perplexity", out var perplexity));
         
         Assert.True(trainingLoss.GetDouble() > 0);
         Assert.True(validationLoss.GetDouble() > 0);
@@ -127,30 +128,59 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<Program>>
         var content = await response.Content.ReadAsStringAsync();
         var startResponse = JsonSerializer.Deserialize<JsonElement>(content);
         
-        Assert.True(startResponse.TryGetProperty("Message", out var message));
-        Assert.True(startResponse.TryGetProperty("TrainingId", out var trainingId));
+        Assert.True(startResponse.TryGetProperty("message", out var message));
+        Assert.True(startResponse.TryGetProperty("trainingId", out var trainingId));
         Assert.False(string.IsNullOrEmpty(message.GetString()));
     }
 
-    [Theory]
-    [InlineData("")]
-    [InlineData(null)]
-    public async Task Generate_Endpoint_Should_Handle_Invalid_Prompts(string prompt)
+    [Fact]
+    public async Task Generate_Endpoint_Should_Return_BadRequest_For_Null_Prompt()
     {
         // Arrange
-        var request = new
-        {
-            Prompt = prompt,
-            MaxTokens = 50,
-            Temperature = 0.7
-        };
+        var request = new { Prompt = (string?)null, MaxTokens = 50, Temperature = 0.7 };
 
         // Act
         var response = await _client.PostAsJsonAsync("/api/generate", request);
 
-        // Assert - Should either succeed with empty prompt handling or return bad request
-        // The actual behavior depends on implementation
-        Assert.True(response.IsSuccessStatusCode || response.StatusCode == System.Net.HttpStatusCode.BadRequest);
+        // Assert
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task OpenApi_Should_Mark_Generate_Prompt_Required_And_NonNullable()
+    {
+        // Act
+        var response = await _client.GetAsync("/swagger/v1/swagger.json");
+
+        // Assert: the published contract matches the 400-on-null behavior
+        response.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var schema = doc.RootElement.GetProperty("components").GetProperty("schemas").GetProperty("GenerateRequest");
+
+        Assert.True(schema.TryGetProperty("required", out var required));
+        Assert.Contains("prompt", required.EnumerateArray().Select(e => e.GetString()));
+
+        var prompt = schema.GetProperty("properties").GetProperty("prompt");
+        Assert.False(prompt.TryGetProperty("nullable", out var nullable) && nullable.GetBoolean());
+    }
+
+    [Fact]
+    public async Task Generate_Endpoint_Should_Accept_Empty_Prompt()
+    {
+        // Arrange: the Dashboard sends "" when its prompt box is left empty
+        var request = new { Prompt = "", MaxTokens = 50, Temperature = 0.7 };
+
+        // Act
+        var response = await _client.PostAsJsonAsync("/api/generate", request);
+
+        // Assert
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+
+        var content = await response.Content.ReadAsStringAsync();
+        var generateResponse = JsonSerializer.Deserialize<JsonElement>(content);
+
+        Assert.True(generateResponse.TryGetProperty("generatedText", out var generatedText));
+        Assert.False(string.IsNullOrEmpty(generatedText.GetString()));
     }
 }
 
@@ -183,18 +213,39 @@ public class DataProcessingIntegrationTests
         // Arrange
         var configPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "..", "..", "..", "config.json");
 
-        // Act & Assert
-        if (File.Exists(configPath))
+        // config.json is checked in, so a missing file is a failure, not a skip
+        Assert.True(File.Exists(configPath), $"config.json not found at {configPath}");
+        var configContent = File.ReadAllText(configPath);
+
+        // Act: load it through the same type the API and trainer use.
+        // Disallow makes any key in the file that no property maps to throw,
+        // so a renamed [JsonPropertyName] can't hide behind a matching default.
+        var config = JsonSerializer.Deserialize<TrainingConfig>(configContent, new JsonSerializerOptions
         {
-            var configContent = File.ReadAllText(configPath);
-            var config = JsonSerializer.Deserialize<JsonElement>(configContent);
-            
-            Assert.True(config.TryGetProperty("ModelConfig", out var modelConfig));
-            Assert.True(config.TryGetProperty("TrainingConfig", out var trainingConfig));
-        }
-        else
-        {
-            Assert.True(true, "Config file not found in test context - skipping test");
-        }
+            UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow
+        });
+        Assert.NotNull(config);
+
+        // Assert: every key the file sets is read into TrainingConfig with the
+        // same value. Comparing against the raw JSON (not "> 0") means a renamed
+        // key fails here instead of silently falling back to a property default.
+        using var raw = JsonDocument.Parse(configContent);
+        var model = raw.RootElement.GetProperty("model");
+        var optimization = raw.RootElement.GetProperty("optimization");
+        var dataset = raw.RootElement.GetProperty("dataset");
+
+        Assert.Equal(model.GetProperty("vocab_size").GetInt32(), config!.Model.VocabSize);
+        Assert.Equal(model.GetProperty("block_size").GetInt32(), config.Model.BlockSize);
+        Assert.Equal(model.GetProperty("embedding_dim").GetInt32(), config.Model.EmbeddingDimension);
+        Assert.Equal(model.GetProperty("num_layers").GetInt32(), config.Model.NumLayers);
+        Assert.Equal(model.GetProperty("num_heads").GetInt32(), config.Model.NumHeads);
+        Assert.Equal(model.GetProperty("dropout").GetDouble(), config.Model.Dropout);
+
+        Assert.Equal(optimization.GetProperty("batch_size").GetInt32(), config.Optimization.BatchSize);
+        Assert.Equal(optimization.GetProperty("learning_rate").GetDouble(), config.Optimization.LearningRate);
+        Assert.Equal(optimization.GetProperty("max_iters").GetInt32(), config.Optimization.MaxIterations);
+
+        Assert.Equal(dataset.GetProperty("training_file").GetString(), config.Dataset.TrainingFile);
+        Assert.Equal(dataset.GetProperty("validation_file").GetString(), config.Dataset.ValidationFile);
     }
 }

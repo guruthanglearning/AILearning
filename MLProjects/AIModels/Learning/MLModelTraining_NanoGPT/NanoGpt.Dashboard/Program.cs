@@ -3,12 +3,27 @@ var builder = WebApplication.CreateBuilder(args);
 // Add services to the container.
 builder.Services.AddRazorPages();
 
+// API base address: the API_URL setting (environment variable or appsettings),
+// e.g. http://nanogpt-api:8080 inside Docker Compose. Defaults to the local API.
+var apiUrl = builder.Configuration["API_URL"];
+if (string.IsNullOrWhiteSpace(apiUrl))
+{
+    apiUrl = "http://localhost:8080/";
+}
+if (!apiUrl.EndsWith('/'))
+{
+    apiUrl += "/"; // relative paths like "api/generate" need a trailing slash
+}
+
 // Add HTTP client for API calls
 builder.Services.AddHttpClient("NanoGptApi", client =>
 {
-    client.BaseAddress = new Uri("http://localhost:8080/");
+    client.BaseAddress = new Uri(apiUrl);
     client.Timeout = TimeSpan.FromSeconds(30);
 });
+
+// Liveness endpoint for the container health check
+builder.Services.AddHealthChecks();
 
 var app = builder.Build();
 
@@ -29,5 +44,6 @@ app.UseRouting();
 app.UseAuthorization();
 
 app.MapRazorPages();
+app.MapHealthChecks("/health");
 
 app.Run();

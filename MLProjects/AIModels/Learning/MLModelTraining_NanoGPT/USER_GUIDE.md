@@ -76,7 +76,7 @@ Before you begin, ensure you have:
          │                       │                       │
 ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
 │   Prometheus    │    │    Grafana      │    │   Docker        │
-│   Port: 9090    │    │   Port: 3001    │    │   Containers    │
+│   Port: 9091    │    │   Port: 3002    │    │   Containers    │
 │   Metrics       │    │   Dashboards    │    │   Management    │
 └─────────────────┘    └─────────────────┘    └─────────────────┘
 ```
@@ -311,7 +311,7 @@ Currently running in development mode without authentication. For production use
 ## 📈 Monitoring & Analytics
 
 ### Grafana Dashboards
-**Access**: http://localhost:3001  
+**Access**: http://localhost:3002  
 **Login**: admin / the `GRAFANA_ADMIN_PASSWORD` environment variable (default `admin`; Grafana asks you to change it on first login). The variable is applied only when Grafana first creates its database in the `grafana-storage` volume, so changing it later does not change an existing password. Reset it with `docker compose exec grafana grafana cli admin reset-admin-password <new-password>`. Its host port is published on 127.0.0.1 only, so other machines can't reach it (containers on the Compose network still can).
 
 #### Available Dashboards:
@@ -335,7 +335,7 @@ Currently running in development mode without authentication. For production use
    - API response times
 
 ### Prometheus Metrics
-**Access**: http://localhost:9090
+**Access**: http://localhost:9091
 
 **Key Metrics to Monitor**:
 - `nanogpt_generation_duration_seconds`: Text generation time

@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 <#
 .SYNOPSIS
     Build and deployment script for NanoGPT project
@@ -112,7 +112,7 @@ try {
         Write-Host "✅ Deployment completed!" -ForegroundColor Green
         Write-Host "🌐 API available at: http://localhost:8080/swagger" -ForegroundColor Yellow
         Write-Host "📊 Dashboard available at: http://localhost:3000" -ForegroundColor Yellow
-        Write-Host "📈 Grafana available at: http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)" -ForegroundColor Yellow
+        Write-Host "📈 Grafana available at: http://localhost:3002 (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)" -ForegroundColor Yellow
     }
     
     Write-Host "🎉 All tasks completed successfully!" -ForegroundColor Green

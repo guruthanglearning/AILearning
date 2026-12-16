@@ -1,4 +1,4 @@
-# TorchSharp Inspector Deployment Script (PowerShell)
+﻿# TorchSharp Inspector Deployment Script (PowerShell)
 # This script builds and deploys the TorchSharp Inspector web application
 
 param(
@@ -12,6 +12,9 @@ $ProjectRoot = $PSScriptRoot
 $DockerComposeFile = Join-Path $ProjectRoot "docker-compose.yml"
 $BuildConfig = "Release"
 $Services = @("nanogpt-api", "nanogpt-dashboard", "torchsharp-inspector", "prometheus", "grafana")
+# Host ports for Prometheus/Grafana (same variables and defaults as docker-compose.yml)
+$PrometheusPort = if ($env:NANOGPT_PROMETHEUS_PORT) { $env:NANOGPT_PROMETHEUS_PORT } else { "9091" }
+$GrafanaPort = if ($env:NANOGPT_GRAFANA_PORT) { $env:NANOGPT_GRAFANA_PORT } else { "3002" }
 
 # Colors for output
 $Red = "Red"
@@ -68,10 +71,13 @@ function Test-Prerequisites {
 function Restore-Packages {
     Write-Info "Restoring NuGet packages..."
     Set-Location $ProjectRoot
-    dotnet restore
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "Failed to restore NuGet packages"
-        exit 1
+    # NanoGpt.sln doesn't include the inspector projects, so restore them explicitly
+    foreach ($Target in @("NanoGpt.sln", "TorchSharpInspector", "TorchSharpInspector.Tests")) {
+        dotnet restore $Target
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to restore NuGet packages for $Target"
+            exit 1
+        }
     }
     Write-Success "NuGet packages restored"
 }
@@ -245,7 +251,7 @@ function Test-Deployment {
     
     # Check Grafana
     try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:3001" -UseBasicParsing -TimeoutSec 5
+        $Response = Invoke-WebRequest -Uri "http://localhost:$GrafanaPort" -UseBasicParsing -TimeoutSec 5
         if ($Response.StatusCode -eq 200) {
             Write-Success "Grafana is responding"
         }
@@ -255,7 +261,7 @@ function Test-Deployment {
     
     # Check Prometheus
     try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:9090" -UseBasicParsing -TimeoutSec 5
+        $Response = Invoke-WebRequest -Uri "http://localhost:$PrometheusPort" -UseBasicParsing -TimeoutSec 5
         if ($Response.StatusCode -eq 200) {
             Write-Success "Prometheus is responding"
         }
@@ -271,8 +277,8 @@ function Show-ServiceUrls {
     Write-Host "🔍 TorchSharp Inspector:  http://localhost:8082" -ForegroundColor $Blue
     Write-Host "📊 API Documentation:      http://localhost:8080/swagger" -ForegroundColor $Yellow
     Write-Host "📊 Inspector API Docs:     http://localhost:8082/api-docs" -ForegroundColor $Yellow
-    Write-Host "📈 Grafana Monitoring:    http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)" -ForegroundColor $Green
-    Write-Host "📊 Prometheus Metrics:     http://localhost:9090" -ForegroundColor $Blue
+    Write-Host "📈 Grafana Monitoring:    http://localhost:$GrafanaPort (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)" -ForegroundColor $Green
+    Write-Host "📊 Prometheus Metrics:     http://localhost:$PrometheusPort" -ForegroundColor $Blue
     Write-Host ""
     Write-Host "Health Checks:" -ForegroundColor $Yellow
     Write-Host "  • API Health:       http://localhost:8080/health"

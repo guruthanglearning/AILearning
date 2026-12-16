@@ -122,7 +122,7 @@ The TorchSharpInspector complements your existing tools:
 
 - **🎭 NanoGPT Dashboard** (`http://localhost:5169`) - Web UI for text generation
 - **🚀 NanoGPT API** (`http://localhost:8080`) - REST endpoints for inference
-- **📊 Grafana** (`http://localhost:3001`) - Monitoring dashboards
+- **📊 Grafana** (`http://localhost:3002`) - Monitoring dashboards
 - **🔍 TorchSharpInspector** - Deep model analysis and diagnostics
 
 ## ✨ Next Steps

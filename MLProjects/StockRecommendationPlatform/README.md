@@ -698,7 +698,8 @@ Both screeners are rebuilt from yfinance, one lookup per stock (~121 symbols), w
 
 - The backend builds both screeners in the background when it starts (`WARM_SCREENERS_ON_STARTUP`).
 - A result is refreshed after 5 minutes, but the page is never held up for it: once a result exists it is shown immediately, and an older-than-5-minute result triggers a single background rebuild that the next load picks up.
-- If a rebuild fails (for example Yahoo rate-limiting), the last good result stays on screen and the next attempt waits at least 60 seconds.
+- If a rebuild fails (for example Yahoo rate-limiting), the last good result stays on screen and the next attempt waits at least 60 seconds after the failure. A rebuild that has prices for fewer than 80% of the stocks the current result has counts as a failure too, since Yahoo errors come back as empty rows rather than errors.
+- Momentum and Value never rebuild at the same time; they share one build lock, because overlapping Yahoo fan-outs come back with missing fundamentals.
 - Only the very first request to a freshly started backend, before its startup build finishes, waits for the build.
 - Each backend process (each Kubernetes pod) keeps its own copy, so two pods can be a few minutes apart.
 
@@ -939,7 +940,7 @@ A degraded agent does **not** stop the analysis — the Supervisor proceeds with
 | ML sentiment | FinBERT via HuggingFace Transformers / external StockPrediction API |
 | Rate limiting | SlowAPI (redis-backed in prod) |
 | Observability | structlog · OpenTelemetry · Prometheus |
-| Testing | pytest + pytest-asyncio · 486 tests · ≥ 80% coverage |
+| Testing | pytest + pytest-asyncio · 490 tests · ≥ 80% coverage |
 | Linting | Ruff |
 
 ### Frontend
@@ -1110,7 +1111,7 @@ pytest -q --cov=app --cov-report=term-missing
 pytest tests/test_agents.py -v
 ```
 
-**Test suite:** 486 tests across 25 test files covering agents, supervisor, providers (yfinance, Polygon, Redis cache), watchlists router, alerts trigger, batch jobs, API hardening, observability, options metrics, options robustness (concurrent safety + semaphore), Polygon WebSocket relay, decision support extras, per-model LLM cost accounting and cost comparison, the OpenAI provider adapter, the Claude Sonnet 5.5 / Opus 5.5 model settings (fallback, effort, pricing), the value screener, the Momentum/Value screener stale-while-revalidate cache, and main cache/endpoints.
+**Test suite:** 490 tests across 25 test files covering agents, supervisor, providers (yfinance, Polygon, Redis cache), watchlists router, alerts trigger, batch jobs, API hardening, observability, options metrics, options robustness (concurrent safety + semaphore), Polygon WebSocket relay, decision support extras, per-model LLM cost accounting and cost comparison, the OpenAI provider adapter, the Claude Sonnet 5.5 / Opus 5.5 model settings (fallback, effort, pricing), the value screener, the Momentum/Value screener stale-while-revalidate cache, and main cache/endpoints.
 
 ---
 

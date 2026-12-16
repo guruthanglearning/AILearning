@@ -11,10 +11,12 @@ import time
 
 import app.main as main_module
 from app.main import (
-    _SCREENER_LAST_REFRESH_ATTEMPT,
+    _SCREENER_LAST_REFRESH_FAILURE,
+    _SCREENER_REFRESH_IN_FLIGHT,
     _TTL_CACHE,
     _screener_cache_get_or_build,
 )
+from app.schemas.agents import MomentumStockRow
 
 KEY = "test_screener"
 
@@ -103,7 +105,7 @@ def test_failed_refresh_keeps_stale_entry_and_throttles_retries():
     a, b = asyncio.run(run())
     assert a == b == {"stale": True}
     assert build.calls == 1  # second stale hit didn't start another rebuild
-    assert KEY in _SCREENER_LAST_REFRESH_ATTEMPT
+    assert KEY in _SCREENER_LAST_REFRESH_FAILURE
 
 
 def test_refresh_retried_after_retry_window(monkeypatch):
@@ -121,20 +123,94 @@ def test_refresh_retried_after_retry_window(monkeypatch):
     assert build.calls == 3
 
 
-def test_no_refresh_scheduled_while_a_build_holds_the_lock():
-    build = _Builder()
+def test_retry_delay_counts_from_the_failure_not_the_start(monkeypatch):
+    """A rebuild that takes longer than the retry window must still block retries
+    for the full window after it fails."""
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr(main_module.time, "monotonic", lambda: clock["now"])
+
+    async def slow_failing_build() -> dict:
+        clock["now"] += 120  # the rebuild itself outlasts the 60 s retry window
+        raise RuntimeError("yahoo down")
+
+    _TTL_CACHE[KEY] = (0.0, {"stale": True})
+
+    async def run():
+        lock = asyncio.Lock()
+        await _screener_cache_get_or_build(KEY, lock, slow_failing_build)
+        await _drain_background_tasks()
+        assert _SCREENER_LAST_REFRESH_FAILURE[KEY] == clock["now"]
+        clock["now"] += 30  # 30 s after the failure: still inside the window
+        await _screener_cache_get_or_build(KEY, lock, slow_failing_build)
+        return list(_SCREENER_REFRESH_IN_FLIGHT), len(main_module._SCREENER_BACKGROUND_TASKS)
+
+    in_flight, tasks = asyncio.run(run())
+    assert in_flight == [] and tasks == 0
+
+
+def test_only_one_refresh_in_flight_per_key():
+    build = _Builder(results=[{"fresh": True}], delay=0.05)
     _make_stale(KEY, {"stale": True})
 
     async def run():
         lock = asyncio.Lock()
-        async with lock:
-            served = await _screener_cache_get_or_build(KEY, lock, build)
+        async with lock:  # another build holds the lock: refresh is queued, not dropped
+            for _ in range(5):
+                assert await _screener_cache_get_or_build(KEY, lock, build) == {"stale": True}
+            assert _SCREENER_REFRESH_IN_FLIGHT == {KEY}
         await _drain_background_tasks()
-        return served
+        return await _screener_cache_get_or_build(KEY, lock, build)
 
-    assert asyncio.run(run()) == {"stale": True}
-    assert build.calls == 0
-    assert KEY not in _SCREENER_LAST_REFRESH_ATTEMPT
+    assert asyncio.run(run()) == {"fresh": True}
+    assert build.calls == 1
+    assert _SCREENER_REFRESH_IN_FLIGHT == set()
+
+
+def _rows(priced: int, total: int = 10) -> dict:
+    stocks = [
+        MomentumStockRow(symbol=f"S{i}", close_price=(100.0 if i < priced else None))
+        for i in range(total)
+    ]
+    return {"rows": [("Technology", stocks, {})], "fetched_at": None}
+
+
+def test_degraded_refresh_keeps_the_better_stale_entry():
+    """yfinance failures surface as symbol-only rows, not exceptions — a rebuild that
+    lost most prices must not replace a good result."""
+    good = _rows(priced=10)
+    build = _Builder(results=[_rows(priced=3)])
+    _make_stale(KEY, good)
+
+    async def run():
+        lock = asyncio.Lock()
+        await _screener_cache_get_or_build(KEY, lock, build)
+        await _drain_background_tasks()
+
+    asyncio.run(run())
+    assert build.calls == 1
+    assert _TTL_CACHE[KEY][1] is good
+    assert KEY in _SCREENER_LAST_REFRESH_FAILURE
+
+
+def test_refresh_with_comparable_coverage_replaces_the_entry():
+    fresh = _rows(priced=9)
+    build = _Builder(results=[fresh])
+    _make_stale(KEY, _rows(priced=10))
+
+    async def run():
+        lock = asyncio.Lock()
+        await _screener_cache_get_or_build(KEY, lock, build)
+        await _drain_background_tasks()
+
+    asyncio.run(run())
+    assert _TTL_CACHE[KEY][1] is fresh
+    assert KEY not in _SCREENER_LAST_REFRESH_FAILURE
+
+
+def test_momentum_and_value_builds_share_one_lock():
+    """Overlapping yfinance fan-outs lose fundamentals, so the two screeners must
+    never build at the same time."""
+    assert main_module._VALUE_FETCH_LOCK is main_module._MOMENTUM_FETCH_LOCK
 
 
 def test_startup_warmup_builds_momentum_then_value(monkeypatch):

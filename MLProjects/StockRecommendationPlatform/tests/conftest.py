@@ -21,10 +21,12 @@ def clear_ttl_cache():
     """_TTL_CACHE is a module-level dict (market quotes, peers, momentum, etc.) — clear it
     between tests so one test's mocked response can't leak into another via the cache."""
     main_module._TTL_CACHE.clear()
-    main_module._SCREENER_LAST_REFRESH_ATTEMPT.clear()
+    main_module._SCREENER_LAST_REFRESH_FAILURE.clear()
+    main_module._SCREENER_REFRESH_IN_FLIGHT.clear()
     yield
     main_module._TTL_CACHE.clear()
-    main_module._SCREENER_LAST_REFRESH_ATTEMPT.clear()
+    main_module._SCREENER_LAST_REFRESH_FAILURE.clear()
+    main_module._SCREENER_REFRESH_IN_FLIGHT.clear()
 
 
 def _build_claude_verdict(

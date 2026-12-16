@@ -104,8 +104,14 @@ def _cache_set(key: str, value: Any) -> None:
 # exists it is always served immediately; an expired one triggers one background
 # rebuild that swaps in the fresh result. Only a process with no result at all
 # (first request before the startup warm-up finishes) waits for the build.
-_SCREENER_REFRESH_RETRY_SECS = 60   # after a failed/started refresh, don't start another for this long
-_SCREENER_LAST_REFRESH_ATTEMPT: dict[str, float] = {}
+_SCREENER_REFRESH_RETRY_SECS = 60   # after a refresh FAILS, don't start another for this long
+# A background rebuild only replaces the current result if it has prices for at least
+# this share of the stocks the current result has. yfinance failures come back as
+# symbol-only rows (not exceptions), so a Yahoo outage would otherwise "succeed" and
+# swap a good result for an empty one.
+_SCREENER_MIN_COVERAGE_RATIO = 0.8
+_SCREENER_LAST_REFRESH_FAILURE: dict[str, float] = {}
+_SCREENER_REFRESH_IN_FLIGHT: set[str] = set()
 _SCREENER_BACKGROUND_TASKS: set[asyncio.Task] = set()
 
 
@@ -141,14 +147,23 @@ def _schedule_screener_refresh(
     build: Callable[[], Awaitable[dict]],
     ttl: float,
 ) -> None:
-    if lock.locked():
-        return  # a build is already running; it will refresh the entry
-    now = time.monotonic()
-    last = _SCREENER_LAST_REFRESH_ATTEMPT.get(cache_key)
-    if last is not None and now - last < _SCREENER_REFRESH_RETRY_SECS:
-        return  # don't re-hammer Yahoo on every request while a rebuild keeps failing
-    _SCREENER_LAST_REFRESH_ATTEMPT[cache_key] = now
+    if cache_key in _SCREENER_REFRESH_IN_FLIGHT:
+        return  # one refresh per key at a time; it may be queued behind the build lock
+    failed_at = _SCREENER_LAST_REFRESH_FAILURE.get(cache_key)
+    if failed_at is not None and time.monotonic() - failed_at < _SCREENER_REFRESH_RETRY_SECS:
+        return  # don't re-hammer Yahoo on every request while rebuilds keep failing
+    _SCREENER_REFRESH_IN_FLIGHT.add(cache_key)
     _track_background_task(asyncio.create_task(_refresh_screener(cache_key, lock, build, ttl)))
+
+
+def _screener_coverage(value: dict) -> int:
+    """How many stocks in a screener cache entry have a price."""
+    return sum(
+        1
+        for _sector, rows, _etf in value.get("rows") or []
+        for row in rows
+        if getattr(row, "close_price", None) is not None
+    )
 
 
 async def _refresh_screener(
@@ -157,16 +172,30 @@ async def _refresh_screener(
     build: Callable[[], Awaitable[dict]],
     ttl: float,
 ) -> None:
-    async with lock:
-        entry = _TTL_CACHE.get(cache_key)
-        if entry is not None and time.monotonic() - entry[0] < ttl:
-            return  # someone else refreshed it while we waited for the lock
-        try:
-            value = await build()
-        except Exception as exc:
-            log.warning("screener_refresh_failed", cache_key=cache_key, error=str(exc))
-            return  # keep serving the stale entry
-        _cache_set(cache_key, value)
+    try:
+        async with lock:
+            entry = _TTL_CACHE.get(cache_key)
+            if entry is not None and time.monotonic() - entry[0] < ttl:
+                return  # someone else refreshed it while we waited for the lock
+            try:
+                value = await build()
+            except Exception as exc:
+                _SCREENER_LAST_REFRESH_FAILURE[cache_key] = time.monotonic()
+                log.warning("screener_refresh_failed", cache_key=cache_key, error=str(exc))
+                return  # keep serving the stale entry
+            if entry is not None:
+                old_cov, new_cov = _screener_coverage(entry[1]), _screener_coverage(value)
+                if new_cov < old_cov * _SCREENER_MIN_COVERAGE_RATIO:
+                    _SCREENER_LAST_REFRESH_FAILURE[cache_key] = time.monotonic()
+                    log.warning(
+                        "screener_refresh_degraded",
+                        cache_key=cache_key, old_priced=old_cov, new_priced=new_cov,
+                    )
+                    return  # keep the better stale entry
+            _SCREENER_LAST_REFRESH_FAILURE.pop(cache_key, None)
+            _cache_set(cache_key, value)
+    finally:
+        _SCREENER_REFRESH_IN_FLIGHT.discard(cache_key)
 
 
 async def _warm_screener_caches() -> None:
@@ -205,8 +234,10 @@ async def lifespan(app: FastAPI):
     if settings.warm_screeners_on_startup:
         _track_background_task(asyncio.create_task(_warm_screener_caches()))
     yield
-    for task in list(_SCREENER_BACKGROUND_TASKS):
+    pending = list(_SCREENER_BACKGROUND_TASKS)
+    for task in pending:
         task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 app = FastAPI(
@@ -1082,8 +1113,8 @@ async def trigger_ingest_warm(
 
 # ── Momentum Sectors ──────────────────────────────────────────────────────────
 
-# Ensures only one concurrent yfinance fetch runs when the cache is cold,
-# preventing thundering-herd from multiple simultaneous browser tabs.
+# Ensures only one screener build (momentum OR value — they share this lock) runs at
+# a time, preventing thundering-herd from multiple simultaneous browser tabs.
 _MOMENTUM_FETCH_LOCK = asyncio.Lock()
 
 _MOMENTUM_UNIVERSE: dict[str, list[str]] = {
@@ -1509,9 +1540,12 @@ async def get_momentum_sectors(
 
 # ── Value Sectors ──────────────────────────────────────────────────────────────
 
-# Same thundering-herd guard as _MOMENTUM_FETCH_LOCK, for the value screener's
-# independent cache key.
-_VALUE_FETCH_LOCK = asyncio.Lock()
+# Deliberately the SAME lock as momentum, not just the same pattern: the two builds
+# fan out over the same universe, and overlapping yfinance fan-outs contend for one
+# session/crumb and come back with fundamentals-less .info (see the note in
+# _build_value_sectors_cache) — so a value build waits for a momentum build and
+# vice versa, whether triggered by a request, a background refresh or the warm-up.
+_VALUE_FETCH_LOCK = _MOMENTUM_FETCH_LOCK
 
 async def _gather_stock_raw(symbols: list[str], max_concurrency: int = 5) -> list[dict]:
     """Bounded-concurrency .info fetch for a batch of symbols — the value screener's

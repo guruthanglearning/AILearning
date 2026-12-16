@@ -146,25 +146,23 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<Program>>
         Assert.Equal(System.Net.HttpStatusCode.BadRequest, response.StatusCode);
     }
 
-    [Theory]
-    [InlineData("")]
-    [InlineData(null)]
-    public async Task Generate_Endpoint_Should_Handle_Invalid_Prompts(string? prompt)
+    [Fact]
+    public async Task Generate_Endpoint_Should_Accept_Empty_Prompt()
     {
-        // Arrange
-        var request = new
-        {
-            Prompt = prompt,
-            MaxTokens = 50,
-            Temperature = 0.7
-        };
+        // Arrange: the Dashboard sends "" when its prompt box is left empty
+        var request = new { Prompt = "", MaxTokens = 50, Temperature = 0.7 };
 
         // Act
         var response = await _client.PostAsJsonAsync("/api/generate", request);
 
-        // Assert - Should either succeed with empty prompt handling or return bad request
-        // The actual behavior depends on implementation
-        Assert.True(response.IsSuccessStatusCode || response.StatusCode == System.Net.HttpStatusCode.BadRequest);
+        // Assert
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+
+        var content = await response.Content.ReadAsStringAsync();
+        var generateResponse = JsonSerializer.Deserialize<JsonElement>(content);
+
+        Assert.True(generateResponse.TryGetProperty("generatedText", out var generatedText));
+        Assert.False(string.IsNullOrEmpty(generatedText.GetString()));
     }
 }
 
@@ -197,25 +195,39 @@ public class DataProcessingIntegrationTests
         // Arrange
         var configPath = Path.Combine(Directory.GetCurrentDirectory(), "..", "..", "..", "..", "config.json");
 
-        // Act & Assert
-        if (File.Exists(configPath))
-        {
-            // Load config.json through the same type the API and trainer use,
-            // so the test fails if the file and TrainingConfig drift apart.
-            var configContent = File.ReadAllText(configPath);
-            var config = JsonSerializer.Deserialize<TrainingConfig>(configContent);
+        // config.json is checked in, so a missing file is a failure, not a skip
+        Assert.True(File.Exists(configPath), $"config.json not found at {configPath}");
+        var configContent = File.ReadAllText(configPath);
 
-            Assert.NotNull(config);
-            Assert.True(config!.Model.VocabSize > 0);
-            Assert.True(config.Model.BlockSize > 0);
-            Assert.True(config.Model.NumLayers > 0);
-            Assert.True(config.Optimization.BatchSize > 0);
-            Assert.True(config.Optimization.LearningRate > 0);
-            Assert.False(string.IsNullOrWhiteSpace(config.Dataset.TrainingFile));
-        }
-        else
+        // Act: load it through the same type the API and trainer use.
+        // Disallow makes any key in the file that no property maps to throw,
+        // so a renamed [JsonPropertyName] can't hide behind a matching default.
+        var config = JsonSerializer.Deserialize<TrainingConfig>(configContent, new JsonSerializerOptions
         {
-            Assert.True(true, "Config file not found in test context - skipping test");
-        }
+            UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow
+        });
+        Assert.NotNull(config);
+
+        // Assert: every key the file sets is read into TrainingConfig with the
+        // same value. Comparing against the raw JSON (not "> 0") means a renamed
+        // key fails here instead of silently falling back to a property default.
+        using var raw = JsonDocument.Parse(configContent);
+        var model = raw.RootElement.GetProperty("model");
+        var optimization = raw.RootElement.GetProperty("optimization");
+        var dataset = raw.RootElement.GetProperty("dataset");
+
+        Assert.Equal(model.GetProperty("vocab_size").GetInt32(), config!.Model.VocabSize);
+        Assert.Equal(model.GetProperty("block_size").GetInt32(), config.Model.BlockSize);
+        Assert.Equal(model.GetProperty("embedding_dim").GetInt32(), config.Model.EmbeddingDimension);
+        Assert.Equal(model.GetProperty("num_layers").GetInt32(), config.Model.NumLayers);
+        Assert.Equal(model.GetProperty("num_heads").GetInt32(), config.Model.NumHeads);
+        Assert.Equal(model.GetProperty("dropout").GetDouble(), config.Model.Dropout);
+
+        Assert.Equal(optimization.GetProperty("batch_size").GetInt32(), config.Optimization.BatchSize);
+        Assert.Equal(optimization.GetProperty("learning_rate").GetDouble(), config.Optimization.LearningRate);
+        Assert.Equal(optimization.GetProperty("max_iters").GetInt32(), config.Optimization.MaxIterations);
+
+        Assert.Equal(dataset.GetProperty("training_file").GetString(), config.Dataset.TrainingFile);
+        Assert.Equal(dataset.GetProperty("validation_file").GetString(), config.Dataset.ValidationFile);
     }
 }

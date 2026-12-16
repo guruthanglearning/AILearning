@@ -504,6 +504,26 @@ docker run --rm -v "${PWD}:/src:ro" mcr.microsoft.com/dotnet/sdk:8.0 bash -c "cp
 
 ### 14.5 Deployment
 
+> **Current state:** the full Compose stack doesn't come up working yet.
+> - The dashboard and inspector images use .NET 10 runtimes for `net8.0` apps and exit at startup with *"You must install or update .NET to run this application"* (known issue 5).
+> - Every container health check needs `curl`, which the images don't have (known issue 6).
+> - The deploy scripts have fresh-checkout and health-wait problems (known issues 10 and 12).
+>
+> The **API container works**. Use the path below until those issues are fixed.
+
+**Working path today: API in Docker, dashboard on the host**
+
+```powershell
+docker compose up -d --build nanogpt-api       # API on http://localhost:8080 (Swagger at /swagger)
+Invoke-RestMethod http://localhost:8080/health # → Healthy  (docker ps shows "unhealthy": known issue 6)
+dotnet run --project NanoGpt.Dashboard         # UI on http://localhost:5169, calls the API on :8080
+docker compose down                            # stop; add -v to also delete the Grafana volume
+```
+
+Prometheus and Grafana can run alongside with `docker compose up -d prometheus grafana`, but they have no metrics to show yet (known issue 7).
+
+**Full-stack scripts (after the known issues are fixed)**
+
 ```powershell
 .\scripts\download_data.ps1      # optional: include the corpus in the API image
 dotnet restore TorchSharpInspector; dotnet restore TorchSharpInspector.Tests   # once per fresh checkout (known issue 12)
@@ -511,23 +531,14 @@ dotnet restore TorchSharpInspector; dotnet restore TorchSharpInspector.Tests   #
 .\deploy.ps1 -SkipTests           # faster redeploy
 .\deploy.ps1 -SkipBuild           # skip .NET restore/build/tests (Docker images are still rebuilt with --no-cache)
 dotnet build TorchSharpInspector.Tests -c Release    # deploy.sh only, once per fresh checkout (known issue 12)
-./deploy.sh                       # Linux/macOS equivalent (--skip-tests, --skip-build)
-```
-
-Or with Compose directly:
-
-```powershell
-docker compose up -d --build
-docker compose ps
-docker compose logs -f nanogpt-api
-docker compose down               # add -v to also delete the Grafana volume
+bash ./deploy.sh                  # Linux/macOS equivalent (--skip-tests, --skip-build); the file isn't marked executable
 ```
 
 | URL | Service |
 |---|---|
 | http://localhost:8080/swagger | NanoGPT API |
-| http://localhost:5169 | Dashboard |
-| http://localhost:8082 | TorchSharp Inspector |
+| http://localhost:5169 | Dashboard (the host `dotnet run` above; the container doesn't start yet) |
+| http://localhost:8082 | TorchSharp Inspector (container doesn't start yet; run it on the host, see §14.2) |
 | http://localhost:9090 | Prometheus |
 | http://localhost:3001 | Grafana (reachable from this machine only) |
 

@@ -182,7 +182,7 @@ loss = cross_entropy(logits.view(-1, vocab), targets.view(-1))
 - `B` = batch size, `T` = sequence length (≤ `block_size`), `C` = `embedding_dim`.
 - With the default config, the model has 6 layers, `C = 384` and a context of 256 characters. `vocab_size` is overridden at training time with the actual number of distinct characters in the corpus (65 for Tiny Shakespeare).
 - **Simplification:** a full GPT block is `LayerNorm → multi-head causal self-attention → residual → LayerNorm → MLP → residual`. Here each block is a single linear projection, so the model has **no attention and no causal mask**. It learns per-position character statistics but cannot attend across the context. `num_heads` and `dropout` are read from the config but not used yet. Adding real transformer blocks is the main item in the [roadmap](#15-known-issues-and-roadmap).
-- Memory: `Forward` and `ForwardWithLoss` run inside `torch.NewDisposeScope()` and move only their results out, which keeps native tensor memory bounded per step.
+- Memory: `Forward` and `ForwardWithLoss` run inside `torch.NewDisposeScope()`, so their intermediate tensors are freed and only the results (logits, loss) are moved out. The training loop doesn't yet dispose those results or the CPU batch tensors, so native memory is reclaimed only by the .NET garbage collector ([known issue 11](#15-known-issues-and-roadmap)).
 
 ---
 
@@ -447,7 +447,7 @@ Git-ignored runtime folders: `data/*.txt`, `checkpoints/`, `logs/`, `bin/`, `obj
 - **Separation of concerns:** all ML logic lives in `NanoGpt.Core`, and the training CLI and API are thin hosts around it.
 - **Strongly typed configuration:** the JSON maps onto `TrainingConfig`, and an integration test guards that mapping.
 - **Contract-first API:** camelCase JSON, an OpenAPI schema with required fields, and tests that pin the contract.
-- **Explicit native-memory scopes:** TorchSharp tensors run inside dispose scopes.
+- **Explicit native-memory scopes:** the model's forward passes run inside TorchSharp dispose scopes. Extending this to the training loop is on the roadmap.
 
 ### 14.2 Development environment
 
@@ -566,6 +566,7 @@ docker compose down               # add -v to also delete the Grafana volume
 | 8 | Inspector `/api/inspector/*` services aren't registered | Those endpoints return 500 |
 | 9 | Unit tests don't call `NanoGpt.Core` classes | Model, trainer and data classes have no direct unit coverage |
 | 10 | `deploy.sh` runs with `set -e`, and its health-wait loop increments with `((attempt++))`, which returns a failing status when `attempt` is 0 | `deploy.sh` exits on the first unsuccessful health-wait iteration instead of retrying |
+| 11 | `NanoGptTrainer.TrainAsync` doesn't dispose the `loss` and `logits` returned by `ForwardWithLoss`, and `EvaluateLoss` disposes `loss` but not `logits`. Neither disposes the CPU batch tensors from `GetBatch` (only their `.to(device)` copies are in `using`). | Native tensor memory per step is freed only when the GC finalizes the tensors, so memory use can grow during long runs |
 
 **Roadmap**
 1. Replace the linear blocks with real transformer blocks: causal multi-head self-attention, MLP, residual connections, pre-LayerNorm and dropout.
@@ -576,4 +577,5 @@ docker compose down               # add -v to also delete the Grafana volume
 6. Register and implement the inspector services, then re-enable the disabled tests.
 7. Add unit tests that exercise `CharacterVocabulary`, `TextDataSource`, `NanoGptLanguageModel` and `NanoGptTrainer` directly.
 8. Fix the `deploy.sh` health-wait loop (for example `attempt=$((attempt + 1))`), and add a `-SkipImageBuild` option for redeploying existing images.
-9. Add a CI workflow (build + test on push).
+9. Wrap each training and evaluation step in `torch.NewDisposeScope()` (or dispose `loss`, `logits` and the batch tensors explicitly).
+10. Add a CI workflow (build + test on push).

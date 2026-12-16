@@ -184,8 +184,27 @@ wait_for_services() {
     if [ "$all_healthy" = true ]; then
         log_success "All services are healthy"
     else
-        log_warning "Some services may not be fully healthy yet"
+        log_error "Services not healthy after $max_attempts attempts; check 'docker compose ps' and 'docker compose logs'"
+        exit 1
     fi
+}
+
+# Resolve the Prometheus/Grafana host ports Compose actually published
+# (covers overrides from the environment and from a .env file)
+resolve_ports() {
+    local p
+    if command -v docker-compose &> /dev/null; then
+        p=$(docker-compose -f "$DOCKER_COMPOSE_FILE" port prometheus 9090 2>/dev/null | tail -n 1)
+        [ -n "$p" ] && PROMETHEUS_PORT="${p##*:}"
+        p=$(docker-compose -f "$DOCKER_COMPOSE_FILE" port grafana 3000 2>/dev/null | tail -n 1)
+        [ -n "$p" ] && GRAFANA_PORT="${p##*:}"
+    else
+        p=$(docker compose -f "$DOCKER_COMPOSE_FILE" port prometheus 9090 2>/dev/null | tail -n 1)
+        [ -n "$p" ] && PROMETHEUS_PORT="${p##*:}"
+        p=$(docker compose -f "$DOCKER_COMPOSE_FILE" port grafana 3000 2>/dev/null | tail -n 1)
+        [ -n "$p" ] && GRAFANA_PORT="${p##*:}"
+    fi
+    return 0
 }
 
 # Verify deployment
@@ -295,6 +314,7 @@ main() {
     build_docker_images
     deploy_services
     wait_for_services
+    resolve_ports
     verify_deployment
     display_urls
     

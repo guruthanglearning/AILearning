@@ -519,7 +519,7 @@ The whole stack runs in Docker Compose: API, dashboard, inspector, Prometheus an
 ./deploy.sh                       # Linux/macOS equivalent (--skip-tests, --skip-build)
 ```
 
-The deploy scripts restore `NanoGpt.sln`, `TorchSharpInspector` and `TorchSharpInspector.Tests` (the inspector projects aren't in the solution), so they work on a fresh checkout. `deploy.ps1` runs in Windows PowerShell 5.1 and PowerShell 7+.
+The deploy scripts restore `NanoGpt.sln`, `TorchSharpInspector` and `TorchSharpInspector.Tests` (the inspector projects aren't in the solution), so they work on a fresh checkout. `deploy.ps1` runs in Windows PowerShell 5.1 and PowerShell 7+. The health wait polls for up to 5 minutes (30 × 10 s): a service with a health check must be `healthy`, the others must be `running`. If they aren't, the script exits with code 1.
 
 Or with Compose directly:
 
@@ -538,7 +538,7 @@ docker compose down                # add -v to also delete the Grafana volume
 | http://localhost:9091 | Prometheus (host port from `NANOGPT_PROMETHEUS_PORT`, default 9091) |
 | http://localhost:3002 | Grafana, reachable from this machine only (host port from `NANOGPT_GRAFANA_PORT`, default 3002) |
 
-Prometheus and Grafana use host ports 9091 and 3002, not their usual 9090 and 3000/3001, so the stack can run alongside other local Prometheus/Grafana instances and dev servers. To change them, set the environment variables before `docker compose up` or the deploy scripts, which read the same variables:
+Prometheus and Grafana use host ports 9091 and 3002, not their usual 9090 and 3000/3001, so the stack can run alongside other local Prometheus/Grafana instances and dev servers. To change them, set the variables in the environment or in a `.env` file next to `docker-compose.yml`. The deploy scripts read the ports Compose actually published (`docker compose port`), so both ways work. The dashboard's monitoring links default to `http://localhost:<port>`. Set `NANOGPT_GRAFANA_URL` and `NANOGPT_PROMETHEUS_URL` to override them, for example when the dashboard is opened from another machine:
 
 ```powershell
 $env:NANOGPT_PROMETHEUS_PORT = "9095"; $env:NANOGPT_GRAFANA_PORT = "3005"; docker compose up -d
@@ -579,7 +579,7 @@ $env:NANOGPT_PROMETHEUS_PORT = "9095"; $env:NANOGPT_GRAFANA_PORT = "3005"; docke
 | 1 | Model blocks are linear layers with no attention | Limited text quality; `num_heads` and `dropout` have no effect |
 | 2 | `/api/generate` returns placeholder text and ignores `temperature`; checkpoint weights aren't loaded | The API and dashboard don't show real model output |
 | 3 | Status, metrics and training-start endpoints are static or stubbed | Values don't reflect real training |
-| 4 | No service exposes Prometheus metrics; `monitoring/grafana/dashboards/` doesn't exist | Prometheus targets are down and Grafana has no dashboards |
+| 4 | No service exposes Prometheus metrics; `monitoring/grafana/dashboards/` doesn't exist | The three application targets in Prometheus are down (only its self-scrape is up), and Grafana has no dashboards |
 | 5 | Inspector `/api/inspector/*` services aren't registered | Those endpoints return 500 |
 | 6 | Unit tests don't call `NanoGpt.Core` classes | Model, trainer and data classes have no direct unit coverage |
 | 7 | `NanoGptTrainer.TrainAsync` doesn't dispose the `loss` and `logits` returned by `ForwardWithLoss`, and `EvaluateLoss` disposes `loss` but not `logits`. Neither disposes the CPU batch tensors from `GetBatch` (only their `.to(device)` copies are in `using`). | Native tensor memory per step is freed only when the GC finalizes the tensors, so memory use can grow during long runs |

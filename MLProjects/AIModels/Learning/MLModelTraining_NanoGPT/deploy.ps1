@@ -215,7 +215,24 @@ function Wait-ForServices {
     if ($AllHealthy) {
         Write-Success "All services are healthy"
     } else {
-        Write-Warning "Some services may not be fully healthy yet"
+        Write-Error "Services not healthy after $MaxAttempts attempts; check 'docker compose ps' and 'docker compose logs'"
+        exit 1
+    }
+}
+
+# Resolve the Prometheus/Grafana host ports Compose actually published
+# (covers overrides from the environment and from a .env file)
+function Resolve-Ports {
+    foreach ($Entry in @(@("prometheus", "9090", "PrometheusPort"), @("grafana", "3000", "GrafanaPort"))) {
+        if (Get-Command docker-compose -ErrorAction SilentlyContinue) {
+            $Published = docker-compose -f $DockerComposeFile port $Entry[0] $Entry[1] 2>$null
+        } else {
+            $Published = docker compose -f $DockerComposeFile port $Entry[0] $Entry[1] 2>$null
+        }
+        $Published = @($Published) | Where-Object { $_ } | Select-Object -Last 1
+        if ($Published) {
+            Set-Variable -Name $Entry[2] -Scope Script -Value ($Published -replace '^.*:', '')
+        }
     }
 }
 
@@ -325,6 +342,7 @@ function Main {
     Build-DockerImages
     Deploy-Services
     Wait-ForServices
+    Resolve-Ports
     Test-Deployment
     Show-ServiceUrls
     

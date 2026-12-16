@@ -123,6 +123,11 @@ app.MapGet("/api/model/status", () =>
 // Text generation endpoint
 app.MapPost("/api/generate", async (GenerateRequest request, NanoGptLanguageModel model) =>
 {
+    if (request.Prompt is null)
+    {
+        return Results.BadRequest(new { Error = "Prompt is required. Send an empty string for an unprompted continuation." });
+    }
+
     try
     {
         Log.Information("Received generation request: {@Request}", request);
@@ -257,7 +262,7 @@ finally
 }
 
 // Request/Response models
-public record GenerateRequest(string Prompt, int MaxTokens = 100, double Temperature = 0.7);
+public record GenerateRequest(string? Prompt, int MaxTokens = 100, double Temperature = 0.7);
 public record GenerateResponse(string GeneratedText, int TokenCount, DateTime CompletionTime, string ModelVersion);
 public record TrainingRequest(int Epochs = 1000, double LearningRate = 3e-4, int BatchSize = 64);
 

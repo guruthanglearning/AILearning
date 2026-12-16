@@ -16,15 +16,18 @@ The source code was restored to `main` from the `copilot/vscode1759508553908` br
 
 | Check | Result |
 |---|---|
-| `dotnet build NanoGpt.sln` (all projects target `net8.0`, TorchSharp-cpu 0.105.1) | Builds, 0 errors, 1 xUnit analyzer warning |
+| `dotnet build NanoGpt.sln` (all projects target `net8.0`, TorchSharp-cpu 0.105.1) | Builds, 0 errors, 0 warnings |
 | `NanoGpt.Tests.Unit` | 12/12 passing |
 | `TorchSharpInspector.Tests` (separate project, not in `NanoGpt.sln`) | 9/9 passing |
-| `NanoGpt.Tests.Integration` | **3/10 passing — 7 known failures** |
+| `NanoGpt.Tests.Integration` | 11/11 passing |
 
-The 7 integration failures pre-date the restore:
-- **5 API tests** (model status, generate, training status, metrics, training start) expect PascalCase JSON properties (e.g. `"Status"`), but the minimal API returns camelCase (ASP.NET Core's default).
-- **`Generate_Endpoint_Should_Handle_Invalid_Prompts(prompt: null)`**: `/api/generate` calls `request.Prompt.ToUpper()` without a null check, catches the exception and returns 500. The test accepts only success or 400.
-- **`Should_Handle_Configuration_Loading`** expects `ModelConfig`/`TrainingConfig` keys, but `config.json` uses `model`/`optimization`.
+**API contract notes** (both checked by the integration tests):
+- Responses use **camelCase** JSON (`status`, `generatedText`, `trainingLoss`, …), ASP.NET Core's default. The Dashboard reads responses with `JsonNamingPolicy.CamelCase`.
+- `POST /api/generate` returns **400** when `prompt` is `null`. An empty string `""` is accepted and returns a generic continuation. The Dashboard sends `""` when the prompt box is left empty.
+
+`config.json` is checked by loading it through `NanoGpt.Core.Configuration.TrainingConfig`, the same type the API and trainer use, so the file and the type can't drift apart unnoticed.
+
+If tests are skipped with *"An Application Control policy has blocked this file"*, Windows Smart App Control has blocked a freshly built DLL. This is a machine policy, not a test failure.
 
 The coverage and "production-ready" figures further down are from the original write-up and have not been re-verified.
 

@@ -53,7 +53,7 @@ public class IndexModel : PageModel
             
             var requestBody = new
             {
-                prompt = InputPrompt,
+                prompt = InputPrompt ?? string.Empty, // an empty form field binds as null; the API rejects null
                 maxTokens = MaxTokens,
                 temperature = Temperature
             };

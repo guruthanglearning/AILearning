@@ -1,4 +1,4 @@
-# TorchSharp Inspector Deployment Script (PowerShell)
+﻿# TorchSharp Inspector Deployment Script (PowerShell)
 # This script builds and deploys the TorchSharp Inspector web application
 
 param(
@@ -12,6 +12,9 @@ $ProjectRoot = $PSScriptRoot
 $DockerComposeFile = Join-Path $ProjectRoot "docker-compose.yml"
 $BuildConfig = "Release"
 $Services = @("nanogpt-api", "nanogpt-dashboard", "torchsharp-inspector", "prometheus", "grafana")
+# Host ports for Prometheus/Grafana (same variables and defaults as docker-compose.yml)
+$PrometheusPort = if ($env:NANOGPT_PROMETHEUS_PORT) { $env:NANOGPT_PROMETHEUS_PORT } else { "9091" }
+$GrafanaPort = if ($env:NANOGPT_GRAFANA_PORT) { $env:NANOGPT_GRAFANA_PORT } else { "3002" }
 
 # Colors for output
 $Red = "Red"
@@ -68,10 +71,13 @@ function Test-Prerequisites {
 function Restore-Packages {
     Write-Info "Restoring NuGet packages..."
     Set-Location $ProjectRoot
-    dotnet restore
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "Failed to restore NuGet packages"
-        exit 1
+    # NanoGpt.sln doesn't include the inspector projects, so restore them explicitly
+    foreach ($Target in @("NanoGpt.sln", "TorchSharpInspector", "TorchSharpInspector.Tests")) {
+        dotnet restore $Target
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to restore NuGet packages for $Target"
+            exit 1
+        }
     }
     Write-Success "NuGet packages restored"
 }
@@ -184,12 +190,15 @@ function Wait-ForServices {
                     $ContainerId = docker compose -f $DockerComposeFile ps -q $Service 2>$null
                 }
                 
+                # Health status when the service defines a health check, otherwise its run state.
+                # A missing container counts as not ready.
+                $Status = ""
                 if ($ContainerId) {
-                    $Status = docker inspect -f '{{.State.Health.Status}}' $ContainerId 2>$null
-                    if (($Status -ne "healthy") -and ($Status -ne "")) {
-                        $AllHealthy = $false
-                        break
-                    }
+                    $Status = docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' $ContainerId 2>$null
+                }
+                if (($Status -ne "healthy") -and ($Status -ne "running")) {
+                    $AllHealthy = $false
+                    break
                 }
             } catch {
                 # Service might not have health check
@@ -206,7 +215,24 @@ function Wait-ForServices {
     if ($AllHealthy) {
         Write-Success "All services are healthy"
     } else {
-        Write-Warning "Some services may not be fully healthy yet"
+        Write-Error "Services not healthy after $MaxAttempts attempts; check 'docker compose ps' and 'docker compose logs'"
+        exit 1
+    }
+}
+
+# Resolve the Prometheus/Grafana host ports Compose actually published
+# (covers overrides from the environment and from a .env file)
+function Resolve-Ports {
+    foreach ($Entry in @(@("prometheus", "9090", "PrometheusPort"), @("grafana", "3000", "GrafanaPort"))) {
+        if (Get-Command docker-compose -ErrorAction SilentlyContinue) {
+            $Published = docker-compose -f $DockerComposeFile port $Entry[0] $Entry[1] 2>$null
+        } else {
+            $Published = docker compose -f $DockerComposeFile port $Entry[0] $Entry[1] 2>$null
+        }
+        $Published = @($Published) | Where-Object { $_ } | Select-Object -Last 1
+        if ($Published) {
+            Set-Variable -Name $Entry[2] -Scope Script -Value ($Published -replace '^.*:', '')
+        }
     }
 }
 
@@ -225,7 +251,7 @@ function Test-Deployment {
     
     # Check Dashboard
     try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:5169" -UseBasicParsing -TimeoutSec 5
+        $Response = Invoke-WebRequest -Uri "http://localhost:5169/health" -UseBasicParsing -TimeoutSec 5
         if ($Response.StatusCode -eq 200) {
             Write-Success "NanoGPT Dashboard is responding"
         }
@@ -245,7 +271,7 @@ function Test-Deployment {
     
     # Check Grafana
     try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:3001" -UseBasicParsing -TimeoutSec 5
+        $Response = Invoke-WebRequest -Uri "http://localhost:$GrafanaPort" -UseBasicParsing -TimeoutSec 5
         if ($Response.StatusCode -eq 200) {
             Write-Success "Grafana is responding"
         }
@@ -255,7 +281,7 @@ function Test-Deployment {
     
     # Check Prometheus
     try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:9090" -UseBasicParsing -TimeoutSec 5
+        $Response = Invoke-WebRequest -Uri "http://localhost:$PrometheusPort" -UseBasicParsing -TimeoutSec 5
         if ($Response.StatusCode -eq 200) {
             Write-Success "Prometheus is responding"
         }
@@ -271,8 +297,8 @@ function Show-ServiceUrls {
     Write-Host "🔍 TorchSharp Inspector:  http://localhost:8082" -ForegroundColor $Blue
     Write-Host "📊 API Documentation:      http://localhost:8080/swagger" -ForegroundColor $Yellow
     Write-Host "📊 Inspector API Docs:     http://localhost:8082/api-docs" -ForegroundColor $Yellow
-    Write-Host "📈 Grafana Monitoring:    http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)" -ForegroundColor $Green
-    Write-Host "📊 Prometheus Metrics:     http://localhost:9090" -ForegroundColor $Blue
+    Write-Host "📈 Grafana Monitoring:    http://localhost:$GrafanaPort (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)" -ForegroundColor $Green
+    Write-Host "📊 Prometheus Metrics:     http://localhost:$PrometheusPort" -ForegroundColor $Blue
     Write-Host ""
     Write-Host "Health Checks:" -ForegroundColor $Yellow
     Write-Host "  • API Health:       http://localhost:8080/health"
@@ -316,6 +342,7 @@ function Main {
     Build-DockerImages
     Deploy-Services
     Wait-ForServices
+    Resolve-Ports
     Test-Deployment
     Show-ServiceUrls
     

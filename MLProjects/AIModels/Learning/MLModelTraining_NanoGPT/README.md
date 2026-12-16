@@ -57,6 +57,7 @@ This is a learning project, and some parts are deliberately simplified. The tabl
 | Dashboard | ⚠️ Partial | Generation form and API health indicator work against the API. The "Model Info" and "Training Metrics" cards are hard-coded. |
 | TorchSharp Inspector | ⚠️ Partial | Home page, diagnostics, `/health` and `/api/version` work. `/api/inspector/*` endpoints return **500** because their services aren't registered in DI. |
 | Prometheus / Grafana | ⚠️ Config only | Containers and datasource are configured, but no service exposes a Prometheus `/metrics` endpoint and no Grafana dashboards are provisioned. |
+| Docker Compose deployment | ✅ Working | All five services start. The API, dashboard and inspector report `healthy`, and the dashboard container calls the API container via `API_URL`. |
 | Automated tests | ✅ 32 passing | Unit 12, integration 11, inspector 9 (see [§14.4](#144-testing)) |
 
 ---
@@ -153,10 +154,12 @@ All containers share the `nanogpt-network` bridge network.
 | Service | Image / build | Host port → container | Volumes |
 |---|---|---|---|
 | `nanogpt-api` | `./Dockerfile` (aspnet 8.0) | `8080→8080`, `8081→8081` | `./logs`, `./data`, `./checkpoints` |
-| `nanogpt-dashboard` | `./NanoGpt.Dashboard/Dockerfile` | `5169→8080` | — |
-| `torchsharp-inspector` | `./TorchSharpInspector/Dockerfile` | `8082→8080` | `./logs`, `./checkpoints → /app/models`, `./TorchSharpInspector/reports` |
-| `prometheus` | `prom/prometheus` | `9090→9090` | `./monitoring/prometheus.yml` |
-| `grafana` | `grafana/grafana` | `127.0.0.1:3001→3000` (localhost only) | `grafana-storage` (named volume), provisioning folders |
+| `nanogpt-dashboard` | `./NanoGpt.Dashboard/Dockerfile` (aspnet 8.0); `API_URL=http://nanogpt-api:8080` | `5169→8080` | — |
+| `torchsharp-inspector` | `./TorchSharpInspector/Dockerfile` (aspnet 8.0) | `8082→8080` | `./logs`, `./checkpoints → /app/models`, `./TorchSharpInspector/reports` |
+| `prometheus` | `prom/prometheus` | `${NANOGPT_PROMETHEUS_PORT:-9091}→9090` | `./monitoring/prometheus.yml` |
+| `grafana` | `grafana/grafana` | `127.0.0.1:${NANOGPT_GRAFANA_PORT:-3002}→3000` (localhost only) | `grafana-storage` (named volume), provisioning folders |
+
+The API, dashboard and inspector each have a `curl`-based health check (API and dashboard probe `/health`, the inspector `/api/health`), and `docker compose ps` reports them `healthy`. The dashboard's Grafana and Prometheus links come from `GRAFANA_URL` and `PROMETHEUS_URL`, which Compose derives from the same port variables.
 
 ---
 
@@ -182,7 +185,7 @@ loss = cross_entropy(logits.view(-1, vocab), targets.view(-1))
 - `B` = batch size, `T` = sequence length (≤ `block_size`), `C` = `embedding_dim`.
 - With the default config, the model has 6 layers, `C = 384` and a context of 256 characters. `vocab_size` is overridden at training time with the actual number of distinct characters in the corpus (65 for Tiny Shakespeare).
 - **Simplification:** a full GPT block is `LayerNorm → multi-head causal self-attention → residual → LayerNorm → MLP → residual`. Here each block is a single linear projection, so the model has **no attention and no causal mask**. It learns per-position character statistics but cannot attend across the context. `num_heads` and `dropout` are read from the config but not used yet. Adding real transformer blocks is the main item in the [roadmap](#15-known-issues-and-roadmap).
-- Memory: `Forward` and `ForwardWithLoss` run inside `torch.NewDisposeScope()`, so their intermediate tensors are freed and only the results (logits, loss) are moved out. The training loop doesn't yet dispose those results or the CPU batch tensors, so native memory is reclaimed only by the .NET garbage collector ([known issue 11](#15-known-issues-and-roadmap)).
+- Memory: `Forward` and `ForwardWithLoss` run inside `torch.NewDisposeScope()`, so their intermediate tensors are freed and only the results (logits, loss) are moved out. The training loop doesn't yet dispose those results or the CPU batch tensors, so native memory is reclaimed only by the .NET garbage collector ([known issue 7](#15-known-issues-and-roadmap)).
 
 ---
 
@@ -368,9 +371,10 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8080/api/generate `
   - explanations of each parameter
 - **Results panel:** generated text, token count, round-trip response time, and API errors with their status and body.
 - **Empty prompt:** a blank prompt box binds as `null`, so the page sends `""` instead.
-- **API address:** the named `HttpClient` `NanoGptApi` uses a fixed base address of **`http://localhost:8080/`** with a 30-second timeout.
+- **API address:** the named `HttpClient` `NanoGptApi` reads its base address from the **`API_URL`** setting (environment variable or `appsettings.json`), with a 30-second timeout. It defaults to `http://localhost:8080/`, and Compose sets `API_URL=http://nanogpt-api:8080`. A trailing `/` is added if missing.
+- **Health:** `GET /health` returns `Healthy`; the container health check uses it.
 
-Run it locally with `dotnet run --project NanoGpt.Dashboard` (http://localhost:5169). It needs the API listening on port 8080: either the Docker API, or `dotnet run --project NanoGpt.Api --urls http://localhost:8080`.
+Run it locally with `dotnet run --project NanoGpt.Dashboard` (http://localhost:5169). By default it calls the API at `http://localhost:8080`: either the Docker API, or `dotnet run --project NanoGpt.Api --urls http://localhost:8080`. To point it elsewhere, set `API_URL`, for example `$env:API_URL = "http://localhost:5012"` for the API's own `dotnet run` port.
 
 ---
 
@@ -397,7 +401,8 @@ MLModelTraining_NanoGPT/
 ├── Directory.Build.props            # NuGet restore path → shared_Environment/dotnet/packages
 ├── config.json                      # model / optimization / dataset / checkpointing / monitoring
 ├── Dockerfile                       # API image (multi-stage, .NET 8)
-├── docker-compose.yml               # api, dashboard, inspector, prometheus, grafana
+├── .dockerignore                    # keeps bin/obj/logs/checkpoints out of the API image (also in NanoGpt.Dashboard/, TorchSharpInspector/)
+├── docker-compose.yml               # api, dashboard, inspector, prometheus (:9091), grafana (:3002)
 ├── build.ps1                        # clean → restore → build → test → publish [→ docker]
 ├── deploy.ps1 / deploy.sh           # prerequisites → build → test → compose up → health wait
 ├── test-api.ps1 / simple-test.ps1   # smoke tests against a running API
@@ -453,7 +458,7 @@ Git-ignored runtime folders: `data/*.txt`, `checkpoints/`, `logs/`, `bin/`, `obj
 
 **Prerequisites**
 - .NET 8 SDK or later. A newer SDK can build `net8.0`, but running it needs the .NET 8 runtime.
-- PowerShell 7+ (Windows) or Bash (Linux/macOS)
+- Windows PowerShell 5.1 or PowerShell 7+ (Windows), or Bash (Linux/macOS)
 - Docker Desktop, for the containerized stack
 - Optional: an NVIDIA GPU with CUDA. To use it, swap `TorchSharp-cpu` for a CUDA build of TorchSharp.
 
@@ -478,7 +483,7 @@ VS Code: `.vscode/tasks.json` has a **Launch NanoGPT Dashboard** task.
 .\build.ps1                    # Release: clean, restore, build, unit + integration tests, publish to .\publish\{api,training}
 .\build.ps1 -Mode Debug        # Debug configuration
 .\build.ps1 -SkipTests         # skip the test step
-.\build.ps1 -Deploy            # also docker build + docker-compose up -d
+.\build.ps1 -Deploy            # also docker build + docker compose up -d --build, then prints the published URLs
 ```
 
 The API `Dockerfile` is a multi-stage build: `sdk:8.0` restore/build → publish → `aspnet:8.0` runtime image. It copies `data/` and `config.json` into the image. On a fresh checkout `data/` holds only `.gitkeep`, which is enough for the build and for the API's current endpoints. Run `scripts/download_data.ps1` first only if you want the corpus inside the image.
@@ -504,44 +509,45 @@ docker run --rm -v "${PWD}:/src:ro" mcr.microsoft.com/dotnet/sdk:8.0 bash -c "cp
 
 ### 14.5 Deployment
 
-> **Current state:** the full Compose stack doesn't come up working yet.
-> - The inspector image doesn't build: its Dockerfile copies `../NanoGpt.Core` from outside its build context (known issue 13).
-> - The dashboard image builds but uses a .NET 10 runtime for a `net8.0` app, so it exits at startup with *"You must install or update .NET to run this application"* (known issue 5).
-> - Every container health check needs `curl`, which the images don't have (known issue 6).
-> - The deploy scripts have fresh-checkout and health-wait problems (known issues 10 and 12).
->
-> The **API container works**. Use the path below until those issues are fixed.
-
-**Working path today: API in Docker, dashboard on the host**
-
-```powershell
-docker compose up -d --build nanogpt-api       # API on http://localhost:8080 (Swagger at /swagger)
-Invoke-RestMethod http://localhost:8080/health # → Healthy  (docker ps shows "unhealthy": known issue 6)
-dotnet run --project NanoGpt.Dashboard         # UI on http://localhost:5169, calls the API on :8080
-docker compose down                            # stop; add -v to also delete the Grafana volume
-```
-
-Prometheus and Grafana can run alongside with `docker compose up -d prometheus grafana`, but they have no metrics to show yet (known issue 7).
-
-**Full-stack scripts (after the known issues are fixed)**
+The whole stack runs in Docker Compose: API, dashboard, inspector, Prometheus and Grafana.
 
 ```powershell
 .\scripts\download_data.ps1      # optional: include the corpus in the API image
-dotnet restore TorchSharpInspector; dotnet restore TorchSharpInspector.Tests   # once per fresh checkout (known issue 12)
-.\deploy.ps1                      # check prerequisites → restore → build → test → compose build → compose up → wait for health
+.\deploy.ps1                      # check prerequisites → restore → build → test → compose build → compose up → wait for health → verify
 .\deploy.ps1 -SkipTests           # faster redeploy
 .\deploy.ps1 -SkipBuild           # skip .NET restore/build/tests (Docker images are still rebuilt with --no-cache)
-dotnet build TorchSharpInspector.Tests -c Release    # deploy.sh only, once per fresh checkout (known issue 12)
-bash ./deploy.sh                  # Linux/macOS equivalent (--skip-tests, --skip-build); the file isn't marked executable
+./deploy.sh                       # Linux/macOS equivalent (--skip-tests, --skip-build)
+```
+
+The deploy scripts restore `NanoGpt.sln`, `TorchSharpInspector` and `TorchSharpInspector.Tests` (the inspector projects aren't in the solution), so they work on a fresh checkout. `deploy.ps1` runs in Windows PowerShell 5.1 and PowerShell 7+. The health wait polls for up to 5 minutes (30 × 10 s): a service with a health check must be `healthy`, the others must be `running`. If they aren't, the script exits with code 1.
+
+Or with Compose directly:
+
+```powershell
+docker compose up -d --build
+docker compose ps                  # api, dashboard and inspector show (healthy)
+docker compose logs -f nanogpt-api
+docker compose down                # add -v to also delete the Grafana volume
 ```
 
 | URL | Service |
 |---|---|
 | http://localhost:8080/swagger | NanoGPT API |
-| http://localhost:5169 | Dashboard (the host `dotnet run` above; the container doesn't start yet) |
-| http://localhost:8082 | TorchSharp Inspector container (doesn't build yet). Run on the host instead (§14.2), where it listens on `http://localhost:5000` by default. |
-| http://localhost:9090 | Prometheus |
-| http://localhost:3001 | Grafana (reachable from this machine only) |
+| http://localhost:5169 | Dashboard (calls the API container at `http://nanogpt-api:8080` through `API_URL`) |
+| http://localhost:8082 | TorchSharp Inspector (API docs at `/api-docs`) |
+| http://localhost:9091 | Prometheus (host port from `NANOGPT_PROMETHEUS_PORT`, default 9091) |
+| http://localhost:3002 | Grafana, reachable from this machine only (host port from `NANOGPT_GRAFANA_PORT`, default 3002) |
+
+Prometheus and Grafana use host ports 9091 and 3002, not their usual 9090 and 3000/3001, so the stack can run alongside other local Prometheus/Grafana instances and dev servers. To change them, set the variables in the environment or in a `.env` file next to `docker-compose.yml`. The deploy scripts read the ports Compose actually published (`docker compose port`), so both ways work. The dashboard's monitoring links default to `http://localhost:<port>`. Set `NANOGPT_GRAFANA_URL` and `NANOGPT_PROMETHEUS_URL` to override them, for example when the dashboard is opened from another machine:
+
+```powershell
+$env:NANOGPT_PROMETHEUS_PORT = "9095"; $env:NANOGPT_GRAFANA_PORT = "3005"; docker compose up -d
+```
+
+**Image notes**
+- All three app images use the `mcr.microsoft.com/dotnet/sdk:8.0` and `aspnet:8.0` images, and install `curl` for their `HEALTHCHECK`.
+- A `.dockerignore` in each build context (`.`, `NanoGpt.Dashboard/`, `TorchSharpInspector/`) keeps host `bin/`, `obj/`, `logs/` and similar out of the images.
+- The dashboard exposes `/health`. The API and inspector expose `/health` (the inspector also exposes `/api/health`).
 
 **Grafana credentials:** user `admin`, with the password from the `GRAFANA_ADMIN_PASSWORD` environment variable (default `admin`; Grafana asks you to change it on first login). Grafana reads the variable only when it first creates its database in the `grafana-storage` volume. To change the password later, run `docker compose exec grafana grafana cli admin reset-admin-password <new-password>`.
 
@@ -553,8 +559,8 @@ bash ./deploy.sh                  # Linux/macOS equivalent (--skip-tests, --skip
 | API logs | Console and `logs/nanogpt-api-{date}.txt`; the `./logs` volume in Docker |
 | Inspector logs | Serilog, `./logs` volume |
 | Checkpoint quality | `checkpoints/*.metrics` (`loss`, `perplexity`) |
-| Liveness | `/health` on the API and inspector (the container health checks need `curl` added first; see [known issue 6](#15-known-issues-and-roadmap)) |
-| Metrics | Prometheus scrapes `/metrics` on the three services every 10–15 s. Grafana is pre-wired to Prometheus as its default datasource. |
+| Liveness | `/health` on the API, dashboard and inspector (the inspector also has `/api/health`, which its Compose health check probes); `docker compose ps` shows `healthy` |
+| Metrics | Prometheus is configured to scrape `/metrics` on the three services every 10–15 s, and Grafana uses Prometheus as its default datasource. The services don't expose `/metrics` yet ([known issue 4](#15-known-issues-and-roadmap)). |
 
 ### 14.7 Maintenance
 
@@ -573,27 +579,18 @@ bash ./deploy.sh                  # Linux/macOS equivalent (--skip-tests, --skip
 | 1 | Model blocks are linear layers with no attention | Limited text quality; `num_heads` and `dropout` have no effect |
 | 2 | `/api/generate` returns placeholder text and ignores `temperature`; checkpoint weights aren't loaded | The API and dashboard don't show real model output |
 | 3 | Status, metrics and training-start endpoints are static or stubbed | Values don't reflect real training |
-| 4 | The dashboard's API base address is hard-coded to `http://localhost:8080/`; Compose sets `API_URL`, but the code doesn't read it | In Docker, the dashboard container can't reach the API container |
-| 5 | `NanoGpt.Dashboard/Dockerfile` and `TorchSharpInspector/Dockerfile` use .NET **10** base images for `net8.0` apps | The containers won't start without the .NET 8 runtime or roll-forward |
-| 6 | Every container health check (the API `Dockerfile` `HEALTHCHECK` and all three Compose `healthcheck`s) runs `curl`, which the `mcr.microsoft.com/dotnet/aspnet` images don't include. The dashboard also has no `/health` endpoint. | The API, dashboard and inspector containers report **unhealthy** even when serving. `deploy.ps1`'s health wait times out. |
-| 7 | No service exposes Prometheus metrics; `monitoring/grafana/dashboards/` doesn't exist | Prometheus targets are down and Grafana has no dashboards |
-| 8 | Inspector `/api/inspector/*` services aren't registered | Those endpoints return 500 |
-| 9 | Unit tests don't call `NanoGpt.Core` classes | Model, trainer and data classes have no direct unit coverage |
-| 10 | `deploy.sh` runs with `set -e`, and its health-wait loop increments with `((attempt++))`, which returns a failing status when `attempt` is 0 | `deploy.sh` exits on the first unsuccessful health-wait iteration instead of retrying |
-| 11 | `NanoGptTrainer.TrainAsync` doesn't dispose the `loss` and `logits` returned by `ForwardWithLoss`, and `EvaluateLoss` disposes `loss` but not `logits`. Neither disposes the CPU batch tensors from `GetBatch` (only their `.to(device)` copies are in `using`). | Native tensor memory per step is freed only when the GC finalizes the tensors, so memory use can grow during long runs |
-| 12 | `deploy.ps1` and `deploy.sh` run `dotnet restore` at the project root, which restores only `NanoGpt.sln`, then build `TorchSharpInspector` with `--no-restore` | On a fresh checkout the deploy fails at the inspector build unless `TorchSharpInspector` (and its tests) were restored first. `deploy.sh` also runs `dotnet test TorchSharpInspector.Tests --no-build` right after building only the inspector app, even with `--skip-tests`, so it also needs the test project built in Release first. |
-| 13 | `TorchSharpInspector/Dockerfile` copies `../NanoGpt.Core/…`, but Compose builds it with context `./TorchSharpInspector`, so paths outside the context aren't available | `docker compose build` (and therefore `docker compose up --build`, `deploy.ps1`, `deploy.sh`) fails with `"/NanoGpt.Core/NanoGpt.Core.csproj": not found` |
+| 4 | No service exposes Prometheus metrics; `monitoring/grafana/dashboards/` doesn't exist | The three application targets in Prometheus are down (only its self-scrape is up), and Grafana has no dashboards |
+| 5 | Inspector `/api/inspector/*` services aren't registered | Those endpoints return 500 |
+| 6 | Unit tests don't call `NanoGpt.Core` classes | Model, trainer and data classes have no direct unit coverage |
+| 7 | `NanoGptTrainer.TrainAsync` doesn't dispose the `loss` and `logits` returned by `ForwardWithLoss`, and `EvaluateLoss` disposes `loss` but not `logits`. Neither disposes the CPU batch tensors from `GetBatch` (only their `.to(device)` copies are in `using`). | Native tensor memory per step is freed only when the GC finalizes the tensors, so memory use can grow during long runs |
 
 **Roadmap**
 1. Replace the linear blocks with real transformer blocks: causal multi-head self-attention, MLP, residual connections, pre-LayerNorm and dropout.
 2. Load the latest checkpoint in the API, and serve real sampling with temperature and top-k.
 3. Run training as a background job behind `/api/training/start`, and report live status and metrics.
-4. Make the dashboard read `API_URL`, add `/health`, align the Dockerfiles with .NET 8, and install `curl` (or use a .NET-based probe) for the health checks.
-5. Expose Prometheus metrics (for example with `prometheus-net`) and provision Grafana dashboards.
-6. Register and implement the inspector services, then re-enable the disabled tests.
-7. Add unit tests that exercise `CharacterVocabulary`, `TextDataSource`, `NanoGptLanguageModel` and `NanoGptTrainer` directly.
-8. Fix the `deploy.sh` health-wait loop (for example `attempt=$((attempt + 1))`), and add a `-SkipImageBuild` option for redeploying existing images.
-9. Wrap each training and evaluation step in `torch.NewDisposeScope()` (or dispose `loss`, `logits` and the batch tensors explicitly).
-10. Restore and build `TorchSharpInspector` and its tests in the deploy scripts (or add both to `NanoGpt.sln`), and gate `deploy.sh`'s inspector test on `--skip-tests`.
-11. Fix the inspector image: drop the two `NanoGpt.Core` `COPY` lines (the project doesn't reference it), or build from the project root and update every `COPY` path in its Dockerfile to match.
-12. Add a CI workflow (build + test on push).
+4. Expose Prometheus metrics (for example with `prometheus-net`) and provision Grafana dashboards.
+5. Register and implement the inspector services, then re-enable the disabled tests.
+6. Add unit tests that exercise `CharacterVocabulary`, `TextDataSource`, `NanoGptLanguageModel` and `NanoGptTrainer` directly.
+7. Wrap each training and evaluation step in `torch.NewDisposeScope()` (or dispose `loss`, `logits` and the batch tensors explicitly).
+8. Add a deploy option that redeploys existing images without rebuilding them (`-SkipBuild` still runs `compose build --no-cache`).
+9. Add a CI workflow (build + test on push).

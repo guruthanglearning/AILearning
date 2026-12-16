@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   nanogpt-api:
     build:
@@ -34,6 +32,10 @@ services:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:8080
       - API_URL=http://nanogpt-api:8080
+      # Browser-facing monitoring links. Override with NANOGPT_GRAFANA_URL / NANOGPT_PROMETHEUS_URL
+      # (e.g. when the dashboard is opened from another machine); default to localhost + the host ports below.
+      - GRAFANA_URL=${NANOGPT_GRAFANA_URL:-http://localhost:${NANOGPT_GRAFANA_PORT:-3002}}
+      - PROMETHEUS_URL=${NANOGPT_PROMETHEUS_URL:-http://localhost:${NANOGPT_PROMETHEUS_PORT:-9091}}
     depends_on:
       - nanogpt-api
     networks:
@@ -70,7 +72,7 @@ services:
   prometheus:
     image: prom/prometheus:latest
     ports:
-      - "9090:9090"
+      - "${NANOGPT_PROMETHEUS_PORT:-9091}:9090"   # host 9091 avoids clashing with other local Prometheus instances
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
     networks:
@@ -79,7 +81,7 @@ services:
   grafana:
     image: grafana/grafana:latest
     ports:
-      - "127.0.0.1:3001:3000"   # Grafana: localhost only
+      - "127.0.0.1:${NANOGPT_GRAFANA_PORT:-3002}:3000"   # Grafana: localhost only; host 3002 avoids common dev-server ports
     environment:
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
     volumes:

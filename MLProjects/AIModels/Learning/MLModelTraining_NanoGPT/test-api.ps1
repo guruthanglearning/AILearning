@@ -1,4 +1,4 @@
-# NanoGPT API Test Script
+﻿# NanoGPT API Test Script
 # Test your trained Shakespeare model with various prompts
 
 Write-Host "🎭 NanoGPT Shakespeare Model API Tester" -ForegroundColor Cyan

@@ -12,6 +12,9 @@ PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOCKER_COMPOSE_FILE="$PROJECT_ROOT/docker-compose.yml"
 BUILD_CONFIG="Release"
 SERVICES=("nanogpt-api" "nanogpt-dashboard" "torchsharp-inspector" "prometheus" "grafana")
+# Host ports for Prometheus/Grafana (same variables and defaults as docker-compose.yml)
+PROMETHEUS_PORT="${NANOGPT_PROMETHEUS_PORT:-9091}"
+GRAFANA_PORT="${NANOGPT_GRAFANA_PORT:-3002}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -70,7 +73,7 @@ build_applications() {
     log_info "Building TorchSharp Inspector..."
     cd "$PROJECT_ROOT/TorchSharpInspector"
     dotnet build --configuration $BUILD_CONFIG --no-restore
-    dotnet test ../TorchSharpInspector.Tests --configuration $BUILD_CONFIG --no-build --verbosity minimal
+    # Inspector tests run in run_tests (skipped with --skip-tests)
     
     # Build NanoGPT Dashboard
     log_info "Building NanoGPT Dashboard..."
@@ -89,7 +92,10 @@ build_applications() {
 restore_packages() {
     log_info "Restoring NuGet packages..."
     cd "$PROJECT_ROOT"
-    dotnet restore
+    # NanoGpt.sln doesn't include the inspector projects, so restore them explicitly
+    dotnet restore NanoGpt.sln
+    dotnet restore TorchSharpInspector
+    dotnet restore TorchSharpInspector.Tests
     log_success "NuGet packages restored"
 }
 
@@ -152,12 +158,17 @@ wait_for_services() {
         
         for service in "${SERVICES[@]}"; do
             if command -v docker-compose &> /dev/null; then
-                status=$(docker-compose -f "$DOCKER_COMPOSE_FILE" ps -q "$service" | xargs docker inspect -f '{{.State.Health.Status}}' 2>/dev/null || echo "unknown")
+                cid=$(docker-compose -f "$DOCKER_COMPOSE_FILE" ps -q "$service")
             else
-                status=$(docker compose -f "$DOCKER_COMPOSE_FILE" ps -q "$service" | xargs docker inspect -f '{{.State.Health.Status}}' 2>/dev/null || echo "unknown")
+                cid=$(docker compose -f "$DOCKER_COMPOSE_FILE" ps -q "$service")
             fi
-            
-            if [ "$status" != "healthy" ] && [ "$status" != "unknown" ]; then
+            # Health status when the service defines a health check, otherwise its run state
+            status=""
+            if [ -n "$cid" ]; then
+                status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || true)
+            fi
+            # healthy = health check passing; running = no health check (prometheus, grafana)
+            if [ "$status" != "healthy" ] && [ "$status" != "running" ]; then
                 all_healthy=false
                 break
             fi
@@ -166,15 +177,34 @@ wait_for_services() {
         if [ "$all_healthy" = false ]; then
             log_info "Waiting for services... (attempt $((attempt + 1))/$max_attempts)"
             sleep 10
-            ((attempt++))
+            attempt=$((attempt + 1))  # ((attempt++)) returns status 1 when attempt is 0, which set -e treats as a failure
         fi
     done
     
     if [ "$all_healthy" = true ]; then
         log_success "All services are healthy"
     else
-        log_warning "Some services may not be fully healthy yet"
+        log_error "Services not healthy after $max_attempts attempts; check 'docker compose ps' and 'docker compose logs'"
+        exit 1
     fi
+}
+
+# Resolve the Prometheus/Grafana host ports Compose actually published
+# (covers overrides from the environment and from a .env file)
+resolve_ports() {
+    local p
+    if command -v docker-compose &> /dev/null; then
+        p=$(docker-compose -f "$DOCKER_COMPOSE_FILE" port prometheus 9090 2>/dev/null | tail -n 1)
+        [ -n "$p" ] && PROMETHEUS_PORT="${p##*:}"
+        p=$(docker-compose -f "$DOCKER_COMPOSE_FILE" port grafana 3000 2>/dev/null | tail -n 1)
+        [ -n "$p" ] && GRAFANA_PORT="${p##*:}"
+    else
+        p=$(docker compose -f "$DOCKER_COMPOSE_FILE" port prometheus 9090 2>/dev/null | tail -n 1)
+        [ -n "$p" ] && PROMETHEUS_PORT="${p##*:}"
+        p=$(docker compose -f "$DOCKER_COMPOSE_FILE" port grafana 3000 2>/dev/null | tail -n 1)
+        [ -n "$p" ] && GRAFANA_PORT="${p##*:}"
+    fi
+    return 0
 }
 
 # Verify deployment
@@ -189,7 +219,7 @@ verify_deployment() {
     fi
     
     # Check Dashboard
-    if curl -f -s "http://localhost:5169" > /dev/null; then
+    if curl -f -s "http://localhost:5169/health" > /dev/null; then
         log_success "NanoGPT Dashboard is responding"
     else
         log_warning "NanoGPT Dashboard health check failed"
@@ -203,14 +233,14 @@ verify_deployment() {
     fi
     
     # Check Grafana
-    if curl -f -s "http://localhost:3001" > /dev/null; then
+    if curl -f -s "http://localhost:$GRAFANA_PORT" > /dev/null; then
         log_success "Grafana is responding"
     else
         log_warning "Grafana health check failed"
     fi
     
     # Check Prometheus
-    if curl -f -s "http://localhost:9090" > /dev/null; then
+    if curl -f -s "http://localhost:$PROMETHEUS_PORT" > /dev/null; then
         log_success "Prometheus is responding"
     else
         log_warning "Prometheus health check failed"
@@ -225,8 +255,8 @@ display_urls() {
     echo -e "${BLUE}🔍 TorchSharp Inspector:${NC}  http://localhost:8082"
     echo -e "${YELLOW}📊 API Documentation:${NC}      http://localhost:8080/swagger"
     echo -e "${YELLOW}📊 Inspector API Docs:${NC}     http://localhost:8082/api-docs"
-    echo -e "${GREEN}📈 Grafana Monitoring:${NC}    http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)"
-    echo -e "${BLUE}📊 Prometheus Metrics:${NC}     http://localhost:9090"
+    echo -e "${GREEN}📈 Grafana Monitoring:${NC}    http://localhost:$GRAFANA_PORT (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)"
+    echo -e "${BLUE}📊 Prometheus Metrics:${NC}     http://localhost:$PROMETHEUS_PORT"
     echo ""
     echo -e "${YELLOW}Health Checks:${NC}"
     echo -e "  • API Health:       http://localhost:8080/health"
@@ -284,6 +314,7 @@ main() {
     build_docker_images
     deploy_services
     wait_for_services
+    resolve_ports
     verify_deployment
     display_urls
     

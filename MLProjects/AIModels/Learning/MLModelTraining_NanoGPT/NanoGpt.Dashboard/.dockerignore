@@ -1,0 +1,8 @@
+**/bin/
+**/obj/
+**/logs/
+**/publish/
+**/TestResults/
+.vs/
+.vscode/
+**/*.user

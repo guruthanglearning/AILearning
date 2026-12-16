@@ -1,29 +1,28 @@
 # TorchSharp Inspector Web Application Dockerfile
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS base
+FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS base
 WORKDIR /app
 EXPOSE 8080
 EXPOSE 8081
 
-# Install required system packages
+# Install required system packages (curl is used by the container HEALTHCHECK)
 RUN apt-get update && apt-get install -y \
+    curl \
     libc6-dev \
     libgdiplus \
     libx11-dev \
     && rm -rf /var/lib/apt/lists/*
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
 WORKDIR /src
 
 # Copy project files
 COPY ["TorchSharpInspector.csproj", "TorchSharpInspector/"]
-COPY ["../NanoGpt.Core/NanoGpt.Core.csproj", "NanoGpt.Core/"]
 
 # Restore dependencies
 RUN dotnet restore "TorchSharpInspector/TorchSharpInspector.csproj"
 
 # Copy source code
 COPY . TorchSharpInspector/
-COPY ../NanoGpt.Core/ NanoGpt.Core/
 
 # Build application
 WORKDIR "/src/TorchSharpInspector"

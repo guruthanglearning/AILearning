@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 A learning sandbox for ML experimentation, not a production app. Two independent sub-projects live under `Learning/`:
 
 - **`Learning/StockPredictionModels/`** — Python scripts that fetch stock data via `yfinance`, engineer 19 technical-indicator features, and train/compare 6 scikit-learn models (Random Forest, Logistic/Linear Regression, SVM/SVR) for direction and price prediction. Fully implemented and runnable.
-- **`Learning/MLModelTraining_NanoGPT/`** — Scaffolding only (`.gitignore` + a VS Code task referencing `NanoGpt.Dashboard/NanoGpt.Dashboard.csproj`, a planned .NET dashboard). No source files exist yet — the `.csproj` the task points to has not been created.
+- **`Learning/MLModelTraining_NanoGPT/`** — .NET 8 + TorchSharp (CPU) character-level NanoGPT trained on Shakespeare. `NanoGpt.sln` holds `NanoGpt.Core` (model, trainer, vocabulary, data loading), `NanoGpt.Training` (console trainer), `NanoGpt.Api` (minimal API), `NanoGpt.Dashboard` (Razor Pages UI), and unit and integration test projects. `TorchSharpInspector/` is a separate diagnostics web app with its own test project, not in the `.sln`. Restored to `main` on 2026-12-16 from the `copilot/vscode1759508553908` branch.
 
 ## Commands (StockPredictionModels)
 
@@ -45,4 +45,4 @@ Performance thresholds (direction accuracy ≥45%/55%/60% for min/good/excellent
 ## Notes
 
 - `Learning/StockPredictionModels/README.md` is a long, aspirational writeup — it references `quick_demo.py` and `test_setup.py`, which do not exist in the current file tree. Trust the actual `.py` files listed above over the README when they disagree.
-- Don't build out `MLModelTraining_NanoGPT` assuming prior work exists — only tooling config is checked in, no dashboard code.
+- `MLModelTraining_NanoGPT`: build with `dotnet build NanoGpt.sln` and test with `dotnet test NanoGpt.sln` from that folder. Unit tests pass (12/12) and `TorchSharpInspector.Tests` pass (9/9). 7 of 10 `NanoGpt.Tests.Integration` tests fail, which pre-dates the restore: 5 expect PascalCase JSON (the API returns camelCase), the `null`-prompt case gets a 500 because `/api/generate` calls `request.Prompt.ToUpper()` without a null check, and the config test expects `ModelConfig`/`TrainingConfig` keys that `config.json` doesn't have. Grafana's host port is published on `127.0.0.1:3001` only (other containers on the Compose network can still reach it); `GRAFANA_ADMIN_PASSWORD` only takes effect when the `grafana-storage` volume is first created. Run `scripts/download_data.ps1` before `docker compose build` (the Dockerfile copies `data/`). Its README's coverage and "production-ready" claims are aspirational. Training data (`data/shakespeare*.txt`) is git-ignored; fetch it with `scripts/download_data.ps1`.

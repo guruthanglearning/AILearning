@@ -271,7 +271,7 @@ function Show-ServiceUrls {
     Write-Host "🔍 TorchSharp Inspector:  http://localhost:8082" -ForegroundColor $Blue
     Write-Host "📊 API Documentation:      http://localhost:8080/swagger" -ForegroundColor $Yellow
     Write-Host "📊 Inspector API Docs:     http://localhost:8082/api-docs" -ForegroundColor $Yellow
-    Write-Host "📈 Grafana Monitoring:    http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD env var, default: admin)" -ForegroundColor $Green
+    Write-Host "📈 Grafana Monitoring:    http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)" -ForegroundColor $Green
     Write-Host "📊 Prometheus Metrics:     http://localhost:9090" -ForegroundColor $Blue
     Write-Host ""
     Write-Host "Health Checks:" -ForegroundColor $Yellow

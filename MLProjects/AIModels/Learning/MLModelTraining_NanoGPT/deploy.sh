@@ -225,7 +225,7 @@ display_urls() {
     echo -e "${BLUE}🔍 TorchSharp Inspector:${NC}  http://localhost:8082"
     echo -e "${YELLOW}📊 API Documentation:${NC}      http://localhost:8080/swagger"
     echo -e "${YELLOW}📊 Inspector API Docs:${NC}     http://localhost:8082/api-docs"
-    echo -e "${GREEN}📈 Grafana Monitoring:${NC}    http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD env var, default: admin)"
+    echo -e "${GREEN}📈 Grafana Monitoring:${NC}    http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)"
     echo -e "${BLUE}📊 Prometheus Metrics:${NC}     http://localhost:9090"
     echo ""
     echo -e "${YELLOW}Health Checks:${NC}"

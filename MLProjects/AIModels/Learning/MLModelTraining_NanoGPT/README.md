@@ -21,9 +21,16 @@ The source code was restored to `main` from the `copilot/vscode1759508553908` br
 | `TorchSharpInspector.Tests` (separate project, not in `NanoGpt.sln`) | 9/9 passing |
 | `NanoGpt.Tests.Integration` | **3/10 passing — 7 known failures** |
 
-The 7 integration failures pre-date the restore. The tests expect PascalCase JSON properties (e.g. `"Status"`), but the minimal API returns camelCase (ASP.NET Core's default). `Should_Handle_Configuration_Loading` expects `ModelConfig`/`TrainingConfig` keys, but `config.json` uses `model`/`optimization`. The coverage and "production-ready" figures further down are from the original write-up and have not been re-verified.
+The 7 integration failures pre-date the restore:
+- **5 API tests** (model status, generate, training status, metrics, training start) expect PascalCase JSON properties (e.g. `"Status"`), but the minimal API returns camelCase (ASP.NET Core's default).
+- **`Generate_Endpoint_Should_Handle_Invalid_Prompts(prompt: null)`**: `/api/generate` calls `request.Prompt.ToUpper()` without a null check, catches the exception and returns 500. The test accepts only success or 400.
+- **`Should_Handle_Configuration_Loading`** expects `ModelConfig`/`TrainingConfig` keys, but `config.json` uses `model`/`optimization`.
 
-Grafana's admin password comes from the `GRAFANA_ADMIN_PASSWORD` environment variable (default `admin`; Grafana prompts for a change on first login) instead of being hard-coded.
+The coverage and "production-ready" figures further down are from the original write-up and have not been re-verified.
+
+**Grafana** is published on `127.0.0.1:3001` only, not on all interfaces. Its admin password comes from the `GRAFANA_ADMIN_PASSWORD` environment variable (default `admin`; Grafana prompts for a change on first login) instead of being hard-coded. Grafana applies that variable **only when it first creates its database**, and the `grafana-storage` volume keeps the stored password after that. Changing the variable later does not change an existing password. Reset it with `docker compose exec grafana grafana cli admin reset-admin-password <new-password>`, or remove the volume (`docker compose down -v`, which also deletes dashboards and settings).
+
+On a fresh checkout `data/` holds only `.gitkeep`. Run `scripts/download_data.ps1` before building the Docker image or training.
 
 ---
 
@@ -306,6 +313,10 @@ dotnet run --project NanoGpt.Api --configuration Release
 
 ### 4️⃣ Docker Deployment (Recommended)
 ```powershell
+# Prerequisite on a fresh checkout: the Dockerfile copies data/ into the image,
+# and the training data is git-ignored, so download it first
+.\scripts\download_data.ps1
+
 # Deploy entire stack with monitoring
 .\deploy.ps1 -Environment local -HealthCheck
 
@@ -428,7 +439,7 @@ services:
     
   grafana:             # Monitoring Dashboards (Port 3001)
     image: grafana/grafana:latest  
-    ports: ["3001:3000"]
+    ports: ["127.0.0.1:3001:3000"]
     environment: ["GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}"]
 ```
 
@@ -473,7 +484,7 @@ After deployment, access services at:
 - **🔍 TorchSharp Inspector**: http://localhost:8082  
 - **📊 API Documentation**: http://localhost:8080/swagger
 - **📊 Inspector API Docs**: http://localhost:8082/api-docs
-- **📈 Grafana Monitoring**: http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD env var, default: admin)
+- **📈 Grafana Monitoring**: http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)
 - **� Prometheus Metrics**: http://localhost:9090
 
 ### 🏥 **Health Monitoring**

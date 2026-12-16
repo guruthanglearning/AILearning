@@ -505,7 +505,8 @@ docker run --rm -v "${PWD}:/src:ro" mcr.microsoft.com/dotnet/sdk:8.0 bash -c "cp
 ### 14.5 Deployment
 
 > **Current state:** the full Compose stack doesn't come up working yet.
-> - The dashboard and inspector images use .NET 10 runtimes for `net8.0` apps and exit at startup with *"You must install or update .NET to run this application"* (known issue 5).
+> - The inspector image doesn't build: its Dockerfile copies `../NanoGpt.Core` from outside its build context (known issue 13).
+> - The dashboard image builds but uses a .NET 10 runtime for a `net8.0` app, so it exits at startup with *"You must install or update .NET to run this application"* (known issue 5).
 > - Every container health check needs `curl`, which the images don't have (known issue 6).
 > - The deploy scripts have fresh-checkout and health-wait problems (known issues 10 and 12).
 >
@@ -538,7 +539,7 @@ bash ./deploy.sh                  # Linux/macOS equivalent (--skip-tests, --skip
 |---|---|
 | http://localhost:8080/swagger | NanoGPT API |
 | http://localhost:5169 | Dashboard (the host `dotnet run` above; the container doesn't start yet) |
-| http://localhost:8082 | TorchSharp Inspector (container doesn't start yet; run it on the host, see §14.2) |
+| http://localhost:8082 | TorchSharp Inspector (the container doesn't build yet; run it on the host, see §14.2) |
 | http://localhost:9090 | Prometheus |
 | http://localhost:3001 | Grafana (reachable from this machine only) |
 
@@ -581,6 +582,7 @@ bash ./deploy.sh                  # Linux/macOS equivalent (--skip-tests, --skip
 | 10 | `deploy.sh` runs with `set -e`, and its health-wait loop increments with `((attempt++))`, which returns a failing status when `attempt` is 0 | `deploy.sh` exits on the first unsuccessful health-wait iteration instead of retrying |
 | 11 | `NanoGptTrainer.TrainAsync` doesn't dispose the `loss` and `logits` returned by `ForwardWithLoss`, and `EvaluateLoss` disposes `loss` but not `logits`. Neither disposes the CPU batch tensors from `GetBatch` (only their `.to(device)` copies are in `using`). | Native tensor memory per step is freed only when the GC finalizes the tensors, so memory use can grow during long runs |
 | 12 | `deploy.ps1` and `deploy.sh` run `dotnet restore` at the project root, which restores only `NanoGpt.sln`, then build `TorchSharpInspector` with `--no-restore` | On a fresh checkout the deploy fails at the inspector build unless `TorchSharpInspector` (and its tests) were restored first. `deploy.sh` also runs `dotnet test TorchSharpInspector.Tests --no-build` right after building only the inspector app, even with `--skip-tests`, so it also needs the test project built in Release first. |
+| 13 | `TorchSharpInspector/Dockerfile` copies `../NanoGpt.Core/…`, but Compose builds it with context `./TorchSharpInspector`, so paths outside the context aren't available | `docker compose build` (and therefore `docker compose up --build`, `deploy.ps1`, `deploy.sh`) fails with `"/NanoGpt.Core/NanoGpt.Core.csproj": not found` |
 
 **Roadmap**
 1. Replace the linear blocks with real transformer blocks: causal multi-head self-attention, MLP, residual connections, pre-LayerNorm and dropout.
@@ -593,4 +595,5 @@ bash ./deploy.sh                  # Linux/macOS equivalent (--skip-tests, --skip
 8. Fix the `deploy.sh` health-wait loop (for example `attempt=$((attempt + 1))`), and add a `-SkipImageBuild` option for redeploying existing images.
 9. Wrap each training and evaluation step in `torch.NewDisposeScope()` (or dispose `loss`, `logits` and the batch tensors explicitly).
 10. Restore and build `TorchSharpInspector` and its tests in the deploy scripts (or add both to `NanoGpt.sln`), and gate `deploy.sh`'s inspector test on `--skip-tests`.
-11. Add a CI workflow (build + test on push).
+11. Build the inspector image from the project root (context `.`, `dockerfile: TorchSharpInspector/Dockerfile`) or drop its unused `NanoGpt.Core` copy.
+12. Add a CI workflow (build + test on push).

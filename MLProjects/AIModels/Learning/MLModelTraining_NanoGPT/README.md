@@ -483,7 +483,7 @@ VS Code: `.vscode/tasks.json` has a **Launch NanoGPT Dashboard** task.
 .\build.ps1                    # Release: clean, restore, build, unit + integration tests, publish to .\publish\{api,training}
 .\build.ps1 -Mode Debug        # Debug configuration
 .\build.ps1 -SkipTests         # skip the test step
-.\build.ps1 -Deploy            # also docker build + docker-compose up -d
+.\build.ps1 -Deploy            # also docker build + docker compose up -d --build, then prints the published URLs
 ```
 
 The API `Dockerfile` is a multi-stage build: `sdk:8.0` restore/build → publish → `aspnet:8.0` runtime image. It copies `data/` and `config.json` into the image. On a fresh checkout `data/` holds only `.gitkeep`, which is enough for the build and for the API's current endpoints. Run `scripts/download_data.ps1` first only if you want the corpus inside the image.

@@ -107,12 +107,19 @@ try {
         docker build -t nanogpt:latest -t "nanogpt:$Version" .
         
         Write-Host "🐳 Starting Docker containers..." -ForegroundColor Cyan
-        docker-compose up -d
-        
+        docker compose up -d --build
+        if ($LASTEXITCODE -ne 0) { throw "docker compose up failed" }
+
+        # Host ports Compose actually published (covers environment and .env overrides)
+        $DashboardPort = ((docker compose port nanogpt-dashboard 8080 2>$null | Select-Object -Last 1) -replace '^.*:', '')
+        $GrafanaPort = ((docker compose port grafana 3000 2>$null | Select-Object -Last 1) -replace '^.*:', '')
+        if (-not $DashboardPort) { $DashboardPort = "5169" }
+        if (-not $GrafanaPort) { $GrafanaPort = "3002" }
+
         Write-Host "✅ Deployment completed!" -ForegroundColor Green
         Write-Host "🌐 API available at: http://localhost:8080/swagger" -ForegroundColor Yellow
-        Write-Host "📊 Dashboard available at: http://localhost:3000" -ForegroundColor Yellow
-        Write-Host "📈 Grafana available at: http://localhost:3002 (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)" -ForegroundColor Yellow
+        Write-Host "📊 Dashboard available at: http://localhost:$DashboardPort" -ForegroundColor Yellow
+        Write-Host "📈 Grafana available at: http://localhost:$GrafanaPort (admin / GRAFANA_ADMIN_PASSWORD on first start, default: admin)" -ForegroundColor Yellow
     }
     
     Write-Host "🎉 All tasks completed successfully!" -ForegroundColor Green

@@ -31,8 +31,8 @@ The goal is to show the full ML engineering lifecycle in the .NET ecosystem: **d
 | Capability | Description |
 |---|---|
 | **Train** | A console app trains a character-level language model on the Tiny Shakespeare corpus (~1.1M characters) with AdamW, gradient clipping, periodic validation and checkpointing. |
-| **Measure** | Training and validation loss are logged every step. Validation **perplexity** (`exp(loss)`) is computed at each evaluation interval. |
-| **Persist** | The best-validation and periodic model weights are saved as TorchSharp `.pt` checkpoints, each with a `.metrics` side file. |
+| **Measure** | Training loss is logged every step. Validation loss and **perplexity** (`exp(loss)`) are computed every `eval_interval` steps. |
+| **Persist** | Model weights are saved as TorchSharp `.pt` checkpoints on each new best validation loss (with a `.metrics` side file) and every `save_interval` steps. |
 | **Serve** | An ASP.NET Core minimal API exposes generation, model status, training status and metrics endpoints, with Swagger/OpenAPI docs. |
 | **Interact** | A Razor Pages dashboard lets a user enter a prompt, choose length and temperature, and view the generated text. |
 | **Diagnose** | A separate MVC app (TorchSharp Inspector) reports system and runtime diagnostics and checks the TorchSharp installation. |
@@ -101,7 +101,7 @@ flowchart LR
         API --> CORE2["NanoGpt.Core"]
         CFG --> API
         CK -. "planned: load weights" .-> API
-        INS["TorchSharp Inspector<br/>MVC + API"] -. "reads" .-> CK
+        INS["TorchSharp Inspector<br/>MVC + API"] -. "planned: inspect" .-> CK
     end
 
     subgraph Ops["Operations"]
@@ -202,7 +202,7 @@ flowchart LR
 1. **Download.** `scripts/download_data.ps1` fetches Tiny Shakespeare and writes a 90/10 character split into `data/`. The data files are git-ignored; `data/.gitkeep` keeps the folder.
 2. **Vocabulary.** `CharacterVocabulary` is built from the **union** of training and validation text, so both splits share one id space. Ids are assigned in sorted character order.
 3. **Encoding.** Each split is encoded once into an `int[]`.
-4. **Batching.** `TextDataSource.GetBatch` samples `batch_size` random start offsets. Each input is a window of `block_size` characters, and its target is the same window shifted by one character (next-character prediction). It throws if the corpus is shorter than `block_size`.
+4. **Batching.** `TextDataSource.GetBatch` samples `batch_size` random start offsets. Each input is a window of `block_size` characters, and its target is the same window shifted by one character (next-character prediction). It throws unless the corpus has at least `block_size + 2` characters.
 
 ---
 
@@ -262,7 +262,7 @@ Exit code `0` means success. `1` means a missing or invalid config, missing data
 2. runs `Forward`, takes the logits at the last position and applies softmax
 3. samples the next id with `torch.multinomial` and appends it
 
-It decodes the result and returns only the newly generated text. An empty prompt starts from a single space. A prompt character that's missing from the vocabulary throws.
+It decodes the result and strips the prompt, so for a non-empty prompt only the new text is returned. An empty prompt seeds the model with a single space, and that space is included at the start of the result. A prompt character that's missing from the vocabulary throws.
 
 **Through the API:** `/api/generate` currently returns placeholder continuations (see [§2](#2-implementation-status)). The API builds a `NanoGptLanguageModel` singleton from `config.json` when a `checkpoints/*.pt` file exists, or from a default config otherwise, but it doesn't load the weights or call the model yet.
 
@@ -308,7 +308,7 @@ It decodes the result and returns only the newly generated text. An empty prompt
 | `monitoring.log_directory` | `MonitoringConfig.LogDirectory` | `logs` | Created at training start |
 | `monitoring.enable_tensorboard` | `EnableTensorBoard` | false | *Not used yet* |
 
-"Default" is the C# property default, which applies when a key is omitted. `config.json` overrides several of them: for example `max_iters` is 5000 in the file and 2000 by default. An integration test loads `config.json` through `TrainingConfig` with unmapped keys disallowed and compares every value, so a renamed key fails the build.
+"Default" is the C# property default, which applies when a key is omitted. `config.json` overrides several of them: for example `max_iters` is 5000 in the file and 2000 by default. An integration test loads `config.json` through `TrainingConfig` with unmapped keys disallowed and compares every value, so a renamed key fails `dotnet test`. `dotnet build` alone doesn't catch it.
 
 ---
 
@@ -508,7 +508,7 @@ docker run --rm -v "${PWD}:/src:ro" mcr.microsoft.com/dotnet/sdk:8.0 bash -c "cp
 .\scripts\download_data.ps1      # required before the first image build
 .\deploy.ps1                      # check prerequisites → restore → build → test → compose build → compose up → wait for health
 .\deploy.ps1 -SkipTests           # faster redeploy
-.\deploy.ps1 -SkipBuild           # redeploy existing images
+.\deploy.ps1 -SkipBuild           # skip .NET restore/build/tests (Docker images are still rebuilt with --no-cache)
 ./deploy.sh                       # Linux/macOS equivalent
 ```
 
@@ -561,10 +561,11 @@ docker compose down               # add -v to also delete the Grafana volume
 | 3 | Status, metrics and training-start endpoints are static or stubbed | Values don't reflect real training |
 | 4 | The dashboard's API base address is hard-coded to `http://localhost:8080/`; Compose sets `API_URL`, but the code doesn't read it | In Docker, the dashboard container can't reach the API container |
 | 5 | `NanoGpt.Dashboard/Dockerfile` and `TorchSharpInspector/Dockerfile` use .NET **10** base images for `net8.0` apps | The containers won't start without the .NET 8 runtime or roll-forward |
-| 6 | Every container health check (the API `Dockerfile` `HEALTHCHECK` and all three Compose `healthcheck`s) runs `curl`, which the `mcr.microsoft.com/dotnet/aspnet` images don't include. The dashboard also has no `/health` endpoint. | The API, dashboard and inspector containers report **unhealthy** even when serving, so `deploy.ps1`/`deploy.sh` health waits time out |
+| 6 | Every container health check (the API `Dockerfile` `HEALTHCHECK` and all three Compose `healthcheck`s) runs `curl`, which the `mcr.microsoft.com/dotnet/aspnet` images don't include. The dashboard also has no `/health` endpoint. | The API, dashboard and inspector containers report **unhealthy** even when serving. `deploy.ps1`'s health wait times out. |
 | 7 | No service exposes Prometheus metrics; `monitoring/grafana/dashboards/` doesn't exist | Prometheus targets are down and Grafana has no dashboards |
 | 8 | Inspector `/api/inspector/*` services aren't registered | Those endpoints return 500 |
 | 9 | Unit tests don't call `NanoGpt.Core` classes | Model, trainer and data classes have no direct unit coverage |
+| 10 | `deploy.sh` runs with `set -e`, and its health-wait loop increments with `((attempt++))`, which returns a failing status when `attempt` is 0 | `deploy.sh` exits on the first unsuccessful health-wait iteration instead of retrying |
 
 **Roadmap**
 1. Replace the linear blocks with real transformer blocks: causal multi-head self-attention, MLP, residual connections, pre-LayerNorm and dropout.
@@ -574,4 +575,5 @@ docker compose down               # add -v to also delete the Grafana volume
 5. Expose Prometheus metrics (for example with `prometheus-net`) and provision Grafana dashboards.
 6. Register and implement the inspector services, then re-enable the disabled tests.
 7. Add unit tests that exercise `CharacterVocabulary`, `TextDataSource`, `NanoGptLanguageModel` and `NanoGptTrainer` directly.
-8. Add a CI workflow (build + test on push).
+8. Fix the `deploy.sh` health-wait loop (for example `attempt=$((attempt + 1))`), and add a `-SkipImageBuild` option for redeploying existing images.
+9. Add a CI workflow (build + test on push).

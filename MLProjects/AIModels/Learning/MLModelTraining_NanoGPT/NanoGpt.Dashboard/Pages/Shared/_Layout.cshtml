@@ -44,7 +44,7 @@
                                     </a>
                                 </li>
                                 <li>
-                                    <a class="dropdown-item" href="http://localhost:3002" target="_blank">
+                                    <a class="dropdown-item" href="@(Configuration["GRAFANA_URL"] ?? "http://localhost:3002")" target="_blank">
                                         <i class="fas fa-chart-line me-2"></i>Grafana Monitoring
                                         <small class="text-muted d-block">Performance metrics</small>
                                     </a>

@@ -32,6 +32,9 @@ services:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:8080
       - API_URL=http://nanogpt-api:8080
+      # Browser-facing monitoring links; follow the host-port overrides below
+      - GRAFANA_URL=http://localhost:${NANOGPT_GRAFANA_PORT:-3002}
+      - PROMETHEUS_URL=http://localhost:${NANOGPT_PROMETHEUS_PORT:-9091}
     depends_on:
       - nanogpt-api
     networks:

@@ -158,13 +158,17 @@ wait_for_services() {
         
         for service in "${SERVICES[@]}"; do
             if command -v docker-compose &> /dev/null; then
-                status=$(docker-compose -f "$DOCKER_COMPOSE_FILE" ps -q "$service" | xargs docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' 2>/dev/null || echo "unknown")
+                cid=$(docker-compose -f "$DOCKER_COMPOSE_FILE" ps -q "$service")
             else
-                status=$(docker compose -f "$DOCKER_COMPOSE_FILE" ps -q "$service" | xargs docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' 2>/dev/null || echo "unknown")
+                cid=$(docker compose -f "$DOCKER_COMPOSE_FILE" ps -q "$service")
             fi
-            
-            # "none" = no health check defined (prometheus, grafana); "unknown" = container not found
-            if [ "$status" != "healthy" ] && [ "$status" != "none" ] && [ "$status" != "unknown" ]; then
+            # Health status when the service defines a health check, otherwise its run state
+            status=""
+            if [ -n "$cid" ]; then
+                status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || true)
+            fi
+            # healthy = health check passing; running = no health check (prometheus, grafana)
+            if [ "$status" != "healthy" ] && [ "$status" != "running" ]; then
                 all_healthy=false
                 break
             fi
@@ -196,7 +200,7 @@ verify_deployment() {
     fi
     
     # Check Dashboard
-    if curl -f -s "http://localhost:5169" > /dev/null; then
+    if curl -f -s "http://localhost:5169/health" > /dev/null; then
         log_success "NanoGPT Dashboard is responding"
     else
         log_warning "NanoGPT Dashboard health check failed"

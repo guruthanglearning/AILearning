@@ -314,7 +314,9 @@ Currently running in development mode without authentication. For production use
 **Access**: http://localhost:3002  
 **Login**: admin / the `GRAFANA_ADMIN_PASSWORD` environment variable (default `admin`; Grafana asks you to change it on first login). The variable is applied only when Grafana first creates its database in the `grafana-storage` volume, so changing it later does not change an existing password. Reset it with `docker compose exec grafana grafana cli admin reset-admin-password <new-password>`. Its host port is published on 127.0.0.1 only, so other machines can't reach it (containers on the Compose network still can).
 
-#### Available Dashboards:
+> **Current state:** no Grafana dashboards are provisioned and the services don't expose Prometheus `/metrics` yet (README §15, known issue 4). Prometheus targets show as down. The dashboards and metrics below are **planned**.
+
+#### Planned Dashboards:
 
 1. **System Overview**
    - CPU and memory usage
@@ -337,7 +339,7 @@ Currently running in development mode without authentication. For production use
 ### Prometheus Metrics
 **Access**: http://localhost:9091
 
-**Key Metrics to Monitor**:
+**Planned Metrics** (not exported yet):
 - `nanogpt_generation_duration_seconds`: Text generation time
 - `inspector_analysis_duration_seconds`: Analysis execution time
 - `system_memory_usage_bytes`: Memory consumption

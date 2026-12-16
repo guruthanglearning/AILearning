@@ -379,11 +379,11 @@
                             <i class="fas fa-code text-primary"></i> API Documentation (Swagger)
                             <small class="d-block text-muted">REST API endpoints and testing interface</small>
                         </a>
-                        <a href="http://localhost:3002" class="list-group-item list-group-item-action" target="_blank">
+                        <a href="@(Configuration["GRAFANA_URL"] ?? "http://localhost:3002")" class="list-group-item list-group-item-action" target="_blank">
                             <i class="fas fa-chart-bar text-success"></i> Grafana Monitoring
                             <small class="d-block text-muted">Performance metrics and dashboards</small>
                         </a>
-                        <a href="http://localhost:9091" class="list-group-item list-group-item-action" target="_blank">
+                        <a href="@(Configuration["PROMETHEUS_URL"] ?? "http://localhost:9091")" class="list-group-item list-group-item-action" target="_blank">
                             <i class="fas fa-database text-warning"></i> Prometheus Metrics
                             <small class="d-block text-muted">Raw metrics and monitoring data</small>
                         </a>

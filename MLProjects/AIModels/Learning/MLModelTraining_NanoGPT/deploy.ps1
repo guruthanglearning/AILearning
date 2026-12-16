@@ -190,12 +190,15 @@ function Wait-ForServices {
                     $ContainerId = docker compose -f $DockerComposeFile ps -q $Service 2>$null
                 }
                 
+                # Health status when the service defines a health check, otherwise its run state.
+                # A missing container counts as not ready.
+                $Status = ""
                 if ($ContainerId) {
-                    $Status = docker inspect -f '{{.State.Health.Status}}' $ContainerId 2>$null
-                    if (($Status -ne "healthy") -and ($Status -ne "")) {
-                        $AllHealthy = $false
-                        break
-                    }
+                    $Status = docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' $ContainerId 2>$null
+                }
+                if (($Status -ne "healthy") -and ($Status -ne "running")) {
+                    $AllHealthy = $false
+                    break
                 }
             } catch {
                 # Service might not have health check
@@ -231,7 +234,7 @@ function Test-Deployment {
     
     # Check Dashboard
     try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:5169" -UseBasicParsing -TimeoutSec 5
+        $Response = Invoke-WebRequest -Uri "http://localhost:5169/health" -UseBasicParsing -TimeoutSec 5
         if ($Response.StatusCode -eq 200) {
             Write-Success "NanoGPT Dashboard is responding"
         }

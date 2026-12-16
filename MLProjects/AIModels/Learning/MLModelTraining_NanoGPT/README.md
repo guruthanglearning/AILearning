@@ -159,7 +159,7 @@ All containers share the `nanogpt-network` bridge network.
 | `prometheus` | `prom/prometheus` | `${NANOGPT_PROMETHEUS_PORT:-9091}→9090` | `./monitoring/prometheus.yml` |
 | `grafana` | `grafana/grafana` | `127.0.0.1:${NANOGPT_GRAFANA_PORT:-3002}→3000` (localhost only) | `grafana-storage` (named volume), provisioning folders |
 
-The API, dashboard and inspector each have a `curl`-based health check against their `/health` endpoint, and `docker compose ps` reports them `healthy`.
+The API, dashboard and inspector each have a `curl`-based health check (API and dashboard probe `/health`, the inspector `/api/health`), and `docker compose ps` reports them `healthy`. The dashboard's Grafana and Prometheus links come from `GRAFANA_URL` and `PROMETHEUS_URL`, which Compose derives from the same port variables.
 
 ---
 
@@ -559,7 +559,7 @@ $env:NANOGPT_PROMETHEUS_PORT = "9095"; $env:NANOGPT_GRAFANA_PORT = "3005"; docke
 | API logs | Console and `logs/nanogpt-api-{date}.txt`; the `./logs` volume in Docker |
 | Inspector logs | Serilog, `./logs` volume |
 | Checkpoint quality | `checkpoints/*.metrics` (`loss`, `perplexity`) |
-| Liveness | `/health` on the API, dashboard and inspector, used by each container's `HEALTHCHECK` (`docker compose ps` shows `healthy`) |
+| Liveness | `/health` on the API, dashboard and inspector (the inspector also has `/api/health`, which its Compose health check probes); `docker compose ps` shows `healthy` |
 | Metrics | Prometheus is configured to scrape `/metrics` on the three services every 10–15 s, and Grafana uses Prometheus as its default datasource. The services don't expose `/metrics` yet ([known issue 4](#15-known-issues-and-roadmap)). |
 
 ### 14.7 Maintenance

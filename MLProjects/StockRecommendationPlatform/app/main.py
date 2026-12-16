@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -96,6 +97,92 @@ def _cache_set(key: str, value: Any) -> None:
     _TTL_CACHE[key] = (time.monotonic(), value)
 
 
+# ── Stale-while-revalidate cache for the sector screeners ─────────────────────
+# A Momentum/Value rebuild fans out ~121 yfinance calls and takes ~10-60 s (longer
+# while Yahoo is answering "Invalid Crumb"). With a plain TTL every visitor after the
+# 5-minute expiry sat on "Loading…" for that whole rebuild. Instead, once a result
+# exists it is always served immediately; an expired one triggers one background
+# rebuild that swaps in the fresh result. Only a process with no result at all
+# (first request before the startup warm-up finishes) waits for the build.
+_SCREENER_REFRESH_RETRY_SECS = 60   # after a failed/started refresh, don't start another for this long
+_SCREENER_LAST_REFRESH_ATTEMPT: dict[str, float] = {}
+_SCREENER_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _track_background_task(task: asyncio.Task) -> None:
+    # Hold a strong reference so the event loop can't garbage-collect a running task.
+    _SCREENER_BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_SCREENER_BACKGROUND_TASKS.discard)
+
+
+async def _screener_cache_get_or_build(
+    cache_key: str,
+    lock: asyncio.Lock,
+    build: Callable[[], Awaitable[dict]],
+    ttl: float = _CACHE_TTL_SECS,
+) -> dict:
+    entry = _TTL_CACHE.get(cache_key)
+    if entry is not None:
+        if time.monotonic() - entry[0] >= ttl:
+            _schedule_screener_refresh(cache_key, lock, build, ttl)
+        return entry[1]
+    async with lock:
+        entry = _TTL_CACHE.get(cache_key)
+        if entry is not None:
+            return entry[1]
+        value = await build()
+        _cache_set(cache_key, value)
+        return value
+
+
+def _schedule_screener_refresh(
+    cache_key: str,
+    lock: asyncio.Lock,
+    build: Callable[[], Awaitable[dict]],
+    ttl: float,
+) -> None:
+    if lock.locked():
+        return  # a build is already running; it will refresh the entry
+    now = time.monotonic()
+    last = _SCREENER_LAST_REFRESH_ATTEMPT.get(cache_key)
+    if last is not None and now - last < _SCREENER_REFRESH_RETRY_SECS:
+        return  # don't re-hammer Yahoo on every request while a rebuild keeps failing
+    _SCREENER_LAST_REFRESH_ATTEMPT[cache_key] = now
+    _track_background_task(asyncio.create_task(_refresh_screener(cache_key, lock, build, ttl)))
+
+
+async def _refresh_screener(
+    cache_key: str,
+    lock: asyncio.Lock,
+    build: Callable[[], Awaitable[dict]],
+    ttl: float,
+) -> None:
+    async with lock:
+        entry = _TTL_CACHE.get(cache_key)
+        if entry is not None and time.monotonic() - entry[0] < ttl:
+            return  # someone else refreshed it while we waited for the lock
+        try:
+            value = await build()
+        except Exception as exc:
+            log.warning("screener_refresh_failed", cache_key=cache_key, error=str(exc))
+            return  # keep serving the stale entry
+        _cache_set(cache_key, value)
+
+
+async def _warm_screener_caches() -> None:
+    # Sequential, not concurrent: overlapping yfinance fan-outs contend for the
+    # same session/crumb (see the note in _build_value_sectors_cache).
+    for cache_key, lock, build in (
+        ("momentum_sectors_all", _MOMENTUM_FETCH_LOCK, _build_momentum_sectors_cache),
+        ("value_sectors_all", _VALUE_FETCH_LOCK, _build_value_sectors_cache),
+    ):
+        try:
+            await _screener_cache_get_or_build(cache_key, lock, build)
+            log.info("screener_cache_warmed", cache_key=cache_key)
+        except Exception as exc:
+            log.warning("screener_cache_warm_failed", cache_key=cache_key, error=str(exc))
+
+
 def _parse_cors_origins(raw: str) -> list[str]:
     if raw.strip() == "*":
         return ["*"]
@@ -115,7 +202,11 @@ async def lifespan(app: FastAPI):
     if settings.polygon_api_key:
         from app.polygon_ws import init_ws_manager
         init_ws_manager(settings.polygon_api_key)
+    if settings.warm_screeners_on_startup:
+        _track_background_task(asyncio.create_task(_warm_screener_caches()))
     yield
+    for task in list(_SCREENER_BACKGROUND_TASKS):
+        task.cancel()
 
 
 app = FastAPI(
@@ -1261,6 +1352,121 @@ def _fetch_stock_raw(sym: str) -> dict:
         return {"symbol": sym}
 
 
+async def _build_momentum_sectors_cache() -> dict:
+    """Build the full momentum_sectors_all cache entry (every sector, unsliced) from yfinance.
+
+    Slow (~10-60 s: one .info call per universe symbol); only ever run under
+    _MOMENTUM_FETCH_LOCK via _screener_cache_get_or_build()."""
+    loop = asyncio.get_event_loop()
+    all_syms = [s for syms in _MOMENTUM_UNIVERSE.values() for s in syms]
+    etf_syms = list(_SECTOR_ETFS.values())
+
+    # ── Phase 1: batch history + per-symbol .info in parallel ──────
+    hist_task = loop.run_in_executor(None, _fetch_universe_history)
+    info_tasks = [loop.run_in_executor(None, _fetch_stock_raw, s) for s in all_syms]
+    etf_tasks  = [loop.run_in_executor(None, _fetch_stock_raw, s) for s in etf_syms]
+    results = list(await asyncio.gather(hist_task, *info_tasks, *etf_tasks))
+    close_df: pd.DataFrame | None = results[0]
+    raw_data: list[dict] = results[1 : 1 + len(all_syms)]
+    etf_data: list[dict] = results[1 + len(all_syms):]
+    etf_map: dict[str, dict] = {d["symbol"]: d for d in etf_data}
+
+    # ── Phase 2: compute returns + RSI from history ───────────────
+    spy_6m: float | None = None
+    hist_map: dict[str, dict] = {}
+
+    if close_df is not None:
+        spy_series = close_df.get("SPY") if "SPY" in close_df.columns else None
+        if spy_series is not None:
+            _, _, spy_6m = _stock_returns(spy_series)
+
+        for sym in all_syms:
+            if sym in close_df.columns:
+                r1m, r3m, r6m = _stock_returns(close_df[sym])
+                vs_spy = (
+                    (r6m - spy_6m)
+                    if r6m is not None and spy_6m is not None
+                    else None
+                )
+                series = close_df[sym].dropna()
+                day_ret: float | None = None
+                if len(series) >= 2:
+                    c0, c1 = float(series.iloc[-2]), float(series.iloc[-1])
+                    if c0 > 0:
+                        day_ret = round((c1 - c0) / c0 * 100.0, 4)
+                hist_map[sym] = {
+                    "return_1m": r1m,
+                    "return_3m": r3m,
+                    "return_6m": r6m,
+                    "vs_spy_6m": vs_spy,
+                    "rsi_14": _rsi(close_df[sym]),
+                    "day_change_pct_hist": day_ret,
+                }
+
+    # ── Phase 3: cross-sectional percentile ranks ─────────────────
+    r6m_vals   = [hist_map.get(d["symbol"], {}).get("return_6m")   for d in raw_data]
+    r3m_vals   = [hist_map.get(d["symbol"], {}).get("return_3m")   for d in raw_data]
+    r1m_vals   = [hist_map.get(d["symbol"], {}).get("return_1m")   for d in raw_data]
+    spy_vals   = [hist_map.get(d["symbol"], {}).get("vs_spy_6m")   for d in raw_data]
+
+    pct_6m  = _percentile_ranks(r6m_vals)
+    pct_3m  = _percentile_ranks(r3m_vals)
+    pct_1m  = _percentile_ranks(r1m_vals)
+    pct_spy = _percentile_ranks(spy_vals)
+
+    # ── Phase 4: build MomentumStockRow objects with final scores ──
+    fetched: list[MomentumStockRow] = []
+    for i, d in enumerate(raw_data):
+        sym = d["symbol"]
+        h = hist_map.get(sym, {})
+        score = _compute_momentum_score_pro(
+            pct_6m[i], pct_3m[i], pct_1m[i], pct_spy[i],
+            h.get("rsi_14"),
+            d.get("close_price"),
+            d.get("sma50"),
+            d.get("sma200"),
+            d.get("week_52_low"),
+            d.get("week_52_high"),
+        )
+        day_chg = d.get("day_change_pct") or h.get("day_change_pct_hist")
+        fetched.append(MomentumStockRow(
+            symbol=sym,
+            company_name=d.get("company_name"),
+            sector=d.get("sector"),
+            industry=d.get("industry"),
+            pre_market=d.get("pre_market"),
+            open_price=d.get("open_price"),
+            close_price=d.get("close_price"),
+            post_market=d.get("post_market"),
+            day_change_pct=day_chg,
+            week_52_high=d.get("week_52_high"),
+            week_52_low=d.get("week_52_low"),
+            market_cap=d.get("market_cap"),
+            momentum_score=score,
+            return_1m=h.get("return_1m"),
+            return_3m=h.get("return_3m"),
+            return_6m=h.get("return_6m"),
+            vs_spy_6m=h.get("vs_spy_6m"),
+            rsi_14=h.get("rsi_14"),
+        ))
+
+    # ── Phase 5: group by sector, sort by score, cache ────────────
+    by_sym = {r.symbol: r for r in fetched}
+    all_sector_rows: list[tuple[str, list[MomentumStockRow], dict]] = []
+    for sector, syms in _MOMENTUM_UNIVERSE.items():
+        sector_rows = [by_sym[s] for s in syms if s in by_sym]
+        sector_rows.sort(
+            key=lambda r: r.momentum_score if r.momentum_score is not None else -1.0,
+            reverse=True,
+        )
+        etf_sym = _SECTOR_ETFS.get(sector)
+        etf_info = etf_map.get(etf_sym, {}) if etf_sym else {}
+        all_sector_rows.append((sector, sector_rows, etf_info))
+
+
+    return {"rows": all_sector_rows, "fetched_at": datetime.now(UTC)}
+
+
 @app.get("/v1/momentum/sectors", response_model=MomentumSectorsResponse)
 @limiter.limit("30/minute")
 async def get_momentum_sectors(
@@ -1279,125 +1485,9 @@ async def get_momentum_sectors(
     """
     cache_key = "momentum_sectors_all"
 
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        all_sector_rows: list[tuple[str, list[MomentumStockRow], dict]] = cached["rows"]
-        fetched_at: datetime = cached["fetched_at"]
-    else:
-        async with _MOMENTUM_FETCH_LOCK:
-            cached = _cache_get(cache_key)
-            if cached is not None:
-                all_sector_rows = cached["rows"]
-                fetched_at = cached["fetched_at"]
-            else:
-                loop = asyncio.get_event_loop()
-                all_syms = [s for syms in _MOMENTUM_UNIVERSE.values() for s in syms]
-                etf_syms = list(_SECTOR_ETFS.values())
-
-                # ── Phase 1: batch history + per-symbol .info in parallel ──────
-                hist_task = loop.run_in_executor(None, _fetch_universe_history)
-                info_tasks = [loop.run_in_executor(None, _fetch_stock_raw, s) for s in all_syms]
-                etf_tasks  = [loop.run_in_executor(None, _fetch_stock_raw, s) for s in etf_syms]
-                results = list(await asyncio.gather(hist_task, *info_tasks, *etf_tasks))
-                close_df: pd.DataFrame | None = results[0]
-                raw_data: list[dict] = results[1 : 1 + len(all_syms)]
-                etf_data: list[dict] = results[1 + len(all_syms):]
-                etf_map: dict[str, dict] = {d["symbol"]: d for d in etf_data}
-
-                # ── Phase 2: compute returns + RSI from history ───────────────
-                spy_6m: float | None = None
-                hist_map: dict[str, dict] = {}
-
-                if close_df is not None:
-                    spy_series = close_df.get("SPY") if "SPY" in close_df.columns else None
-                    if spy_series is not None:
-                        _, _, spy_6m = _stock_returns(spy_series)
-
-                    for sym in all_syms:
-                        if sym in close_df.columns:
-                            r1m, r3m, r6m = _stock_returns(close_df[sym])
-                            vs_spy = (
-                                (r6m - spy_6m)
-                                if r6m is not None and spy_6m is not None
-                                else None
-                            )
-                            series = close_df[sym].dropna()
-                            day_ret: float | None = None
-                            if len(series) >= 2:
-                                c0, c1 = float(series.iloc[-2]), float(series.iloc[-1])
-                                if c0 > 0:
-                                    day_ret = round((c1 - c0) / c0 * 100.0, 4)
-                            hist_map[sym] = {
-                                "return_1m": r1m,
-                                "return_3m": r3m,
-                                "return_6m": r6m,
-                                "vs_spy_6m": vs_spy,
-                                "rsi_14": _rsi(close_df[sym]),
-                                "day_change_pct_hist": day_ret,
-                            }
-
-                # ── Phase 3: cross-sectional percentile ranks ─────────────────
-                r6m_vals   = [hist_map.get(d["symbol"], {}).get("return_6m")   for d in raw_data]
-                r3m_vals   = [hist_map.get(d["symbol"], {}).get("return_3m")   for d in raw_data]
-                r1m_vals   = [hist_map.get(d["symbol"], {}).get("return_1m")   for d in raw_data]
-                spy_vals   = [hist_map.get(d["symbol"], {}).get("vs_spy_6m")   for d in raw_data]
-
-                pct_6m  = _percentile_ranks(r6m_vals)
-                pct_3m  = _percentile_ranks(r3m_vals)
-                pct_1m  = _percentile_ranks(r1m_vals)
-                pct_spy = _percentile_ranks(spy_vals)
-
-                # ── Phase 4: build MomentumStockRow objects with final scores ──
-                fetched: list[MomentumStockRow] = []
-                for i, d in enumerate(raw_data):
-                    sym = d["symbol"]
-                    h = hist_map.get(sym, {})
-                    score = _compute_momentum_score_pro(
-                        pct_6m[i], pct_3m[i], pct_1m[i], pct_spy[i],
-                        h.get("rsi_14"),
-                        d.get("close_price"),
-                        d.get("sma50"),
-                        d.get("sma200"),
-                        d.get("week_52_low"),
-                        d.get("week_52_high"),
-                    )
-                    day_chg = d.get("day_change_pct") or h.get("day_change_pct_hist")
-                    fetched.append(MomentumStockRow(
-                        symbol=sym,
-                        company_name=d.get("company_name"),
-                        sector=d.get("sector"),
-                        industry=d.get("industry"),
-                        pre_market=d.get("pre_market"),
-                        open_price=d.get("open_price"),
-                        close_price=d.get("close_price"),
-                        post_market=d.get("post_market"),
-                        day_change_pct=day_chg,
-                        week_52_high=d.get("week_52_high"),
-                        week_52_low=d.get("week_52_low"),
-                        market_cap=d.get("market_cap"),
-                        momentum_score=score,
-                        return_1m=h.get("return_1m"),
-                        return_3m=h.get("return_3m"),
-                        return_6m=h.get("return_6m"),
-                        vs_spy_6m=h.get("vs_spy_6m"),
-                        rsi_14=h.get("rsi_14"),
-                    ))
-
-                # ── Phase 5: group by sector, sort by score, cache ────────────
-                by_sym = {r.symbol: r for r in fetched}
-                all_sector_rows: list[tuple[str, list[MomentumStockRow], dict]] = []
-                for sector, syms in _MOMENTUM_UNIVERSE.items():
-                    sector_rows = [by_sym[s] for s in syms if s in by_sym]
-                    sector_rows.sort(
-                        key=lambda r: r.momentum_score if r.momentum_score is not None else -1.0,
-                        reverse=True,
-                    )
-                    etf_sym = _SECTOR_ETFS.get(sector)
-                    etf_info = etf_map.get(etf_sym, {}) if etf_sym else {}
-                    all_sector_rows.append((sector, sector_rows, etf_info))
-
-                fetched_at = datetime.now(UTC)
-                _cache_set(cache_key, {"rows": all_sector_rows, "fetched_at": fetched_at})
+    cached = await _screener_cache_get_or_build(cache_key, _MOMENTUM_FETCH_LOCK, _build_momentum_sectors_cache)
+    all_sector_rows = cached["rows"]
+    fetched_at: datetime = cached["fetched_at"]
 
     sectors = [
         SectorMomentum(
@@ -1887,6 +1977,157 @@ def _piotroski_fscore(
     }
 
 
+async def _build_value_sectors_cache() -> dict:
+    """Build the full value_sectors_all cache entry (every sector, unsliced) from yfinance.
+
+    Slow (~10-60 s: one .info call per universe symbol); only ever run under
+    _VALUE_FETCH_LOCK via _screener_cache_get_or_build()."""
+    sym_to_sector = {
+        s: sector for sector, syms in _MOMENTUM_UNIVERSE.items() for s in syms
+    }
+    all_syms = [s for syms in _MOMENTUM_UNIVERSE.values() for s in syms]
+    etf_syms = list(_SECTOR_ETFS.values())
+
+    # ── Phase 1: per-symbol .info, bounded concurrency (reuses the same
+    # extraction helper as momentum, now carrying the value fields too),
+    # then ONE batch price-history download for the trend guard. Run
+    # sequentially, not concurrently: overlapping yf.download with the
+    # first .info calls returned fundamentals-less .info for the first
+    # batch of symbols (yfinance session/crumb contention) ──
+    results = await _gather_stock_raw(all_syms + etf_syms)
+    close_df = await asyncio.get_event_loop().run_in_executor(None, _fetch_universe_history)
+    # Annual statements for the Piotroski F-score: day-cached per symbol,
+    # fetched last for the same contention reason.
+    statements = await _gather_statements(all_syms)
+    return_6m_map: dict[str, float | None] = {}
+    if close_df is not None:
+        for sym in all_syms:
+            if sym in close_df.columns:
+                return_6m_map[sym] = _stock_returns(close_df[sym])[2]
+    raw_data: list[dict] = results[: len(all_syms)]
+    etf_data: list[dict] = results[len(all_syms):]
+    etf_map: dict[str, dict] = {d["symbol"]: d for d in etf_data}
+
+    # Rank against the UNIVERSE's own sector bucket, not yfinance's live
+    # sector string — guarantees the ranking group matches the sector the
+    # UI groups/displays under.
+    sector_labels = [sym_to_sector.get(d["symbol"]) for d in raw_data]
+
+    # ── Phase 2: derive "higher is better" yield metrics ───────────
+    def _earnings_yield(d: dict) -> float | None:
+        ev_ebitda = d.get("ev_to_ebitda")
+        return (1.0 / ev_ebitda) * 100.0 if ev_ebitda and ev_ebitda > 0 else None
+
+    def _book_yield(d: dict) -> float | None:
+        pb = d.get("price_to_book")
+        return (1.0 / pb) * 100.0 if pb and pb > 0 else None
+
+    def _fcf_yield(d: dict) -> float | None:
+        # Levered FCF (after interest) belongs over equity value, not EV.
+        # Require a positive denominator so negative FCF can never flip
+        # into a positive yield.
+        fcf, mcap = d.get("free_cashflow"), d.get("market_cap")
+        return (fcf / mcap) * 100.0 if fcf is not None and mcap and mcap > 0 else None
+
+    def _sales_yield(d: dict) -> float | None:
+        ps = d.get("price_to_sales")
+        return (1.0 / ps) * 100.0 if ps and ps > 0 else None
+
+    def _peg_inv(d: dict) -> float | None:
+        peg = d.get("peg_ratio")
+        return (1.0 / peg) * 100.0 if peg and peg > 0 else None
+
+    def _fcf_to_net_income(d: dict) -> float | None:
+        fcf, ni = d.get("free_cashflow"), d.get("net_income")
+        return (fcf / ni) if fcf is not None and ni and ni > 0 else None
+
+    fcf_vals = [_fcf_yield(d) for d in raw_data]
+    pct_ey  = _percentile_ranks_by_group([_earnings_yield(d) for d in raw_data], sector_labels)
+    pct_by  = _percentile_ranks_by_group([_book_yield(d) for d in raw_data], sector_labels)
+    pct_fy  = _percentile_ranks_by_group(fcf_vals, sector_labels)
+    pct_sy  = _percentile_ranks_by_group([_sales_yield(d) for d in raw_data], sector_labels)
+    pct_peg = _percentile_ranks_by_group([_peg_inv(d) for d in raw_data], sector_labels)
+    pct_div = _percentile_ranks_by_group([d.get("dividend_yield_pct") for d in raw_data], sector_labels)
+
+    # ── Phase 3: build ValueStockRow objects with final scores ─────
+    fetched: list[ValueStockRow] = []
+    for i, d in enumerate(raw_data):
+        fcf_to_ni = _fcf_to_net_income(d)
+        breakdown = _value_score_breakdown(
+            pct_ey[i], pct_by[i], pct_fy[i], pct_sy[i], pct_peg[i], pct_div[i],
+            d.get("return_on_assets_pct"),
+            d.get("current_ratio"),
+            fcf_to_ni,
+            d.get("debt_to_equity_pct"),
+        )
+        score, cheap_pts, quality_pts, penalty_pts = (
+            breakdown if breakdown is not None else (None, None, None, None)
+        )
+        r6m = return_6m_map.get(d["symbol"])
+        price, sma200 = d.get("close_price"), d.get("sma200")
+        graham_number, margin_of_safety_pct = _graham_number_and_margin(
+            d.get("trailing_eps"), d.get("book_value_per_share"), d.get("close_price"),
+        )
+        fscore = _piotroski_fscore(
+            statements[i],
+            financial_sector=sector_labels[i] == "Financials",
+            industry=d.get("industry"),
+        ) or {}
+        fetched.append(ValueStockRow(
+            symbol=d["symbol"],
+            company_name=d.get("company_name"),
+            sector=d.get("sector"),
+            industry=d.get("industry"),
+            close_price=d.get("close_price"),
+            day_change_pct=d.get("day_change_pct"),
+            week_52_high=d.get("week_52_high"),
+            week_52_low=d.get("week_52_low"),
+            market_cap=d.get("market_cap"),
+            value_score=score,
+            score_cheapness_pts=cheap_pts,
+            score_quality_pts=quality_pts,
+            score_penalty_pts=penalty_pts,
+            return_6m_pct=(r6m * 100.0 if r6m is not None else None),
+            above_sma200=(price > sma200 if price is not None and sma200 else None),
+            trend_signal=_value_trend_signal(r6m, price, sma200),
+            pe_ratio=d.get("pe_ratio"),
+            forward_pe=d.get("forward_pe"),
+            price_to_book=d.get("price_to_book"),
+            price_to_sales=d.get("price_to_sales"),
+            ev_to_ebitda=d.get("ev_to_ebitda"),
+            peg_ratio=d.get("peg_ratio"),
+            fcf_yield_pct=fcf_vals[i],
+            dividend_yield_pct=d.get("dividend_yield_pct"),
+            return_on_assets_pct=d.get("return_on_assets_pct"),
+            current_ratio=d.get("current_ratio"),
+            fcf_to_net_income=fcf_to_ni,
+            debt_to_equity_pct=d.get("debt_to_equity_pct"),
+            graham_number=graham_number,
+            margin_of_safety_pct=margin_of_safety_pct,
+            piotroski_score=fscore.get("score"),
+            piotroski_max=fscore.get("max"),
+            piotroski_bank_style=fscore.get("bank_style", False),
+            piotroski_fiscal_year=fscore.get("fiscal_year"),
+            piotroski_tests=fscore.get("tests", []),
+        ))
+
+    # ── Phase 4: group by sector, sort by score, cache ─────────────
+    by_sym = {r.symbol: r for r in fetched}
+    all_sector_rows = []
+    for sector, syms in _MOMENTUM_UNIVERSE.items():
+        sector_rows = [by_sym[s] for s in syms if s in by_sym]
+        sector_rows.sort(
+            key=lambda r: r.value_score if r.value_score is not None else -1.0,
+            reverse=True,
+        )
+        etf_sym = _SECTOR_ETFS.get(sector)
+        etf_info = etf_map.get(etf_sym, {}) if etf_sym else {}
+        all_sector_rows.append((sector, sector_rows, etf_info))
+
+
+    return {"rows": all_sector_rows, "fetched_at": datetime.now(UTC)}
+
+
 @app.get("/v1/value/sectors", response_model=ValueSectorsResponse)
 @limiter.limit("30/minute")
 async def get_value_sectors(
@@ -1914,161 +2155,9 @@ async def get_value_sectors(
     """
     cache_key = "value_sectors_all"
 
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        all_sector_rows: list[tuple[str, list[ValueStockRow], dict]] = cached["rows"]
-        fetched_at: datetime = cached["fetched_at"]
-    else:
-        async with _VALUE_FETCH_LOCK:
-            cached = _cache_get(cache_key)
-            if cached is not None:
-                all_sector_rows = cached["rows"]
-                fetched_at = cached["fetched_at"]
-            else:
-                sym_to_sector = {
-                    s: sector for sector, syms in _MOMENTUM_UNIVERSE.items() for s in syms
-                }
-                all_syms = [s for syms in _MOMENTUM_UNIVERSE.values() for s in syms]
-                etf_syms = list(_SECTOR_ETFS.values())
-
-                # ── Phase 1: per-symbol .info, bounded concurrency (reuses the same
-                # extraction helper as momentum, now carrying the value fields too),
-                # then ONE batch price-history download for the trend guard. Run
-                # sequentially, not concurrently: overlapping yf.download with the
-                # first .info calls returned fundamentals-less .info for the first
-                # batch of symbols (yfinance session/crumb contention) ──
-                results = await _gather_stock_raw(all_syms + etf_syms)
-                close_df = await asyncio.get_event_loop().run_in_executor(None, _fetch_universe_history)
-                # Annual statements for the Piotroski F-score: day-cached per symbol,
-                # fetched last for the same contention reason.
-                statements = await _gather_statements(all_syms)
-                return_6m_map: dict[str, float | None] = {}
-                if close_df is not None:
-                    for sym in all_syms:
-                        if sym in close_df.columns:
-                            return_6m_map[sym] = _stock_returns(close_df[sym])[2]
-                raw_data: list[dict] = results[: len(all_syms)]
-                etf_data: list[dict] = results[len(all_syms):]
-                etf_map: dict[str, dict] = {d["symbol"]: d for d in etf_data}
-
-                # Rank against the UNIVERSE's own sector bucket, not yfinance's live
-                # sector string — guarantees the ranking group matches the sector the
-                # UI groups/displays under.
-                sector_labels = [sym_to_sector.get(d["symbol"]) for d in raw_data]
-
-                # ── Phase 2: derive "higher is better" yield metrics ───────────
-                def _earnings_yield(d: dict) -> float | None:
-                    ev_ebitda = d.get("ev_to_ebitda")
-                    return (1.0 / ev_ebitda) * 100.0 if ev_ebitda and ev_ebitda > 0 else None
-
-                def _book_yield(d: dict) -> float | None:
-                    pb = d.get("price_to_book")
-                    return (1.0 / pb) * 100.0 if pb and pb > 0 else None
-
-                def _fcf_yield(d: dict) -> float | None:
-                    # Levered FCF (after interest) belongs over equity value, not EV.
-                    # Require a positive denominator so negative FCF can never flip
-                    # into a positive yield.
-                    fcf, mcap = d.get("free_cashflow"), d.get("market_cap")
-                    return (fcf / mcap) * 100.0 if fcf is not None and mcap and mcap > 0 else None
-
-                def _sales_yield(d: dict) -> float | None:
-                    ps = d.get("price_to_sales")
-                    return (1.0 / ps) * 100.0 if ps and ps > 0 else None
-
-                def _peg_inv(d: dict) -> float | None:
-                    peg = d.get("peg_ratio")
-                    return (1.0 / peg) * 100.0 if peg and peg > 0 else None
-
-                def _fcf_to_net_income(d: dict) -> float | None:
-                    fcf, ni = d.get("free_cashflow"), d.get("net_income")
-                    return (fcf / ni) if fcf is not None and ni and ni > 0 else None
-
-                fcf_vals = [_fcf_yield(d) for d in raw_data]
-                pct_ey  = _percentile_ranks_by_group([_earnings_yield(d) for d in raw_data], sector_labels)
-                pct_by  = _percentile_ranks_by_group([_book_yield(d) for d in raw_data], sector_labels)
-                pct_fy  = _percentile_ranks_by_group(fcf_vals, sector_labels)
-                pct_sy  = _percentile_ranks_by_group([_sales_yield(d) for d in raw_data], sector_labels)
-                pct_peg = _percentile_ranks_by_group([_peg_inv(d) for d in raw_data], sector_labels)
-                pct_div = _percentile_ranks_by_group([d.get("dividend_yield_pct") for d in raw_data], sector_labels)
-
-                # ── Phase 3: build ValueStockRow objects with final scores ─────
-                fetched: list[ValueStockRow] = []
-                for i, d in enumerate(raw_data):
-                    fcf_to_ni = _fcf_to_net_income(d)
-                    breakdown = _value_score_breakdown(
-                        pct_ey[i], pct_by[i], pct_fy[i], pct_sy[i], pct_peg[i], pct_div[i],
-                        d.get("return_on_assets_pct"),
-                        d.get("current_ratio"),
-                        fcf_to_ni,
-                        d.get("debt_to_equity_pct"),
-                    )
-                    score, cheap_pts, quality_pts, penalty_pts = (
-                        breakdown if breakdown is not None else (None, None, None, None)
-                    )
-                    r6m = return_6m_map.get(d["symbol"])
-                    price, sma200 = d.get("close_price"), d.get("sma200")
-                    graham_number, margin_of_safety_pct = _graham_number_and_margin(
-                        d.get("trailing_eps"), d.get("book_value_per_share"), d.get("close_price"),
-                    )
-                    fscore = _piotroski_fscore(
-                        statements[i],
-                        financial_sector=sector_labels[i] == "Financials",
-                        industry=d.get("industry"),
-                    ) or {}
-                    fetched.append(ValueStockRow(
-                        symbol=d["symbol"],
-                        company_name=d.get("company_name"),
-                        sector=d.get("sector"),
-                        industry=d.get("industry"),
-                        close_price=d.get("close_price"),
-                        day_change_pct=d.get("day_change_pct"),
-                        week_52_high=d.get("week_52_high"),
-                        week_52_low=d.get("week_52_low"),
-                        market_cap=d.get("market_cap"),
-                        value_score=score,
-                        score_cheapness_pts=cheap_pts,
-                        score_quality_pts=quality_pts,
-                        score_penalty_pts=penalty_pts,
-                        return_6m_pct=(r6m * 100.0 if r6m is not None else None),
-                        above_sma200=(price > sma200 if price is not None and sma200 else None),
-                        trend_signal=_value_trend_signal(r6m, price, sma200),
-                        pe_ratio=d.get("pe_ratio"),
-                        forward_pe=d.get("forward_pe"),
-                        price_to_book=d.get("price_to_book"),
-                        price_to_sales=d.get("price_to_sales"),
-                        ev_to_ebitda=d.get("ev_to_ebitda"),
-                        peg_ratio=d.get("peg_ratio"),
-                        fcf_yield_pct=fcf_vals[i],
-                        dividend_yield_pct=d.get("dividend_yield_pct"),
-                        return_on_assets_pct=d.get("return_on_assets_pct"),
-                        current_ratio=d.get("current_ratio"),
-                        fcf_to_net_income=fcf_to_ni,
-                        debt_to_equity_pct=d.get("debt_to_equity_pct"),
-                        graham_number=graham_number,
-                        margin_of_safety_pct=margin_of_safety_pct,
-                        piotroski_score=fscore.get("score"),
-                        piotroski_max=fscore.get("max"),
-                        piotroski_bank_style=fscore.get("bank_style", False),
-                        piotroski_fiscal_year=fscore.get("fiscal_year"),
-                        piotroski_tests=fscore.get("tests", []),
-                    ))
-
-                # ── Phase 4: group by sector, sort by score, cache ─────────────
-                by_sym = {r.symbol: r for r in fetched}
-                all_sector_rows = []
-                for sector, syms in _MOMENTUM_UNIVERSE.items():
-                    sector_rows = [by_sym[s] for s in syms if s in by_sym]
-                    sector_rows.sort(
-                        key=lambda r: r.value_score if r.value_score is not None else -1.0,
-                        reverse=True,
-                    )
-                    etf_sym = _SECTOR_ETFS.get(sector)
-                    etf_info = etf_map.get(etf_sym, {}) if etf_sym else {}
-                    all_sector_rows.append((sector, sector_rows, etf_info))
-
-                fetched_at = datetime.now(UTC)
-                _cache_set(cache_key, {"rows": all_sector_rows, "fetched_at": fetched_at})
+    cached = await _screener_cache_get_or_build(cache_key, _VALUE_FETCH_LOCK, _build_value_sectors_cache)
+    all_sector_rows = cached["rows"]
+    fetched_at: datetime = cached["fetched_at"]
 
     sectors = [
         SectorValue(

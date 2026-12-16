@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     # Phase 2 — batch concurrency
     batch_concurrency: int = 5
 
+    # Build the Momentum + Value screener caches in the background at startup, so the
+    # first visitor to those pages doesn't wait ~10-60 s for a cold yfinance fan-out.
+    # Set WARM_SCREENERS_ON_STARTUP=false to skip (tests do, so they never hit Yahoo).
+    warm_screeners_on_startup: bool = True
+
     # Phase 11 — Claude LLM decision engine
     anthropic_api_key: str | None = None
 

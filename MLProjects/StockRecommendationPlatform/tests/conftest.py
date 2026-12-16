@@ -10,12 +10,23 @@ from app.services.claude_service import ClaudeVerdict
 
 
 @pytest.fixture(autouse=True)
+def no_screener_warmup(monkeypatch):
+    """The app lifespan warms the Momentum/Value screener caches from yfinance on
+    startup — every `with TestClient(app)` would otherwise hit Yahoo for real."""
+    monkeypatch.setattr(main_module.settings, "warm_screeners_on_startup", False)
+
+
+@pytest.fixture(autouse=True)
 def clear_ttl_cache():
     """_TTL_CACHE is a module-level dict (market quotes, peers, momentum, etc.) — clear it
     between tests so one test's mocked response can't leak into another via the cache."""
     main_module._TTL_CACHE.clear()
+    main_module._SCREENER_LAST_REFRESH_FAILURE.clear()
+    main_module._SCREENER_BUILD_TASKS.clear()
     yield
     main_module._TTL_CACHE.clear()
+    main_module._SCREENER_LAST_REFRESH_FAILURE.clear()
+    main_module._SCREENER_BUILD_TASKS.clear()
 
 
 def _build_claude_verdict(

@@ -692,6 +692,17 @@ Screens the same 110-stock universe for cheap stocks, comparing each stock with 
 
 The F-score, Trend and Graham Number are shown alongside the Score, not blended into it.
 
+#### Data freshness (Momentum and Value)
+
+Both screeners are rebuilt from yfinance, one lookup per stock (~121 symbols), which takes roughly 10–60 seconds. So the pages don't make you wait for that:
+
+- The backend builds both screeners in the background when it starts (`WARM_SCREENERS_ON_STARTUP`).
+- A result is refreshed after 5 minutes, but the page is never held up for it: once a result exists it is shown immediately, and an older-than-5-minute result triggers a single background rebuild that the next load picks up.
+- If a rebuild fails (for example Yahoo rate-limiting), the last good result stays on screen and the next attempt waits at least 60 seconds after the failure. A rebuild that has prices or scores for fewer than 80% of the stocks the current result has counts as a failure too, since Yahoo errors come back as empty rows or missing history rather than errors.
+- Momentum and Value never rebuild at the same time; they share one build lock, because overlapping Yahoo fan-outs come back with missing fundamentals.
+- Only the very first request to a freshly started backend, before its startup build finishes, waits for the build.
+- Each backend process (each Kubernetes pod) keeps its own copy, so two pods can be a few minutes apart.
+
 ---
 
 ### 4. Watchlists (`/watchlists`)
@@ -887,8 +898,8 @@ A degraded agent does **not** stop the analysis — the Supervisor proceeds with
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/v1/momentum/sectors?top_n=5` | Top-N momentum stocks per GICS sector (cross-sectional scoring) |
-| `GET` | `/v1/value/sectors?limit=10` | Top-N value stocks per GICS sector: sector-relative value score with its breakdown, trend signal, Graham Number and Piotroski F-score |
+| `GET` | `/v1/momentum/sectors?limit=10` | Top-N momentum stocks per GICS sector (cross-sectional scoring). Served from a stale-while-revalidate cache — see [Data freshness](#data-freshness-momentum-and-value) |
+| `GET` | `/v1/value/sectors?limit=10` | Top-N value stocks per GICS sector: sector-relative value score with its breakdown, trend signal, Graham Number and Piotroski F-score. Same stale-while-revalidate cache as momentum |
 
 ### WebSocket
 
@@ -929,7 +940,7 @@ A degraded agent does **not** stop the analysis — the Supervisor proceeds with
 | ML sentiment | FinBERT via HuggingFace Transformers / external StockPrediction API |
 | Rate limiting | SlowAPI (redis-backed in prod) |
 | Observability | structlog · OpenTelemetry · Prometheus |
-| Testing | pytest + pytest-asyncio · 478 tests · ≥ 80% coverage |
+| Testing | pytest + pytest-asyncio · 494 tests · ≥ 80% coverage |
 | Linting | Ruff |
 
 ### Frontend
@@ -983,6 +994,7 @@ All settings can be overridden via environment variables or a `.env` file in the
 | `OTEL_ENDPOINT` | *(empty)* | OTLP gRPC endpoint (empty → console exporter) |
 | `LOG_LEVEL` | `INFO` | structlog log level |
 | `BATCH_CONCURRENCY` | `5` | Concurrent symbols per batch job |
+| `WARM_SCREENERS_ON_STARTUP` | `true` | Build the Momentum and Value screener caches in the background at startup |
 | `ANTHROPIC_API_KEY` | *(required)* | Claude API key — needed for the Anthropic-family LLM models |
 | `OPENAI_API_KEY` | *(optional)* | OpenAI API key — needed only if GPT-4o mini is selected as the analysis model |
 
@@ -1099,7 +1111,7 @@ pytest -q --cov=app --cov-report=term-missing
 pytest tests/test_agents.py -v
 ```
 
-**Test suite:** 478 tests across 24 test files covering agents, supervisor, providers (yfinance, Polygon, Redis cache), watchlists router, alerts trigger, batch jobs, API hardening, observability, options metrics, options robustness (concurrent safety + semaphore), Polygon WebSocket relay, decision support extras, per-model LLM cost accounting and cost comparison, the OpenAI provider adapter, the Claude Sonnet 5.5 / Opus 5.5 model settings (fallback, effort, pricing), the value screener, and main cache/endpoints.
+**Test suite:** 494 tests across 25 test files covering agents, supervisor, providers (yfinance, Polygon, Redis cache), watchlists router, alerts trigger, batch jobs, API hardening, observability, options metrics, options robustness (concurrent safety + semaphore), Polygon WebSocket relay, decision support extras, per-model LLM cost accounting and cost comparison, the OpenAI provider adapter, the Claude Sonnet 5.5 / Opus 5.5 model settings (fallback, effort, pricing), the value screener, the Momentum/Value screener stale-while-revalidate cache, and main cache/endpoints.
 
 ---
 
@@ -1447,6 +1459,7 @@ StockRecommendationPlatform/
 │   ├── test_polygon_ws.py
 │   ├── test_providers.py
 │   ├── test_providers_impl.py
+│   ├── test_screener_cache.py          ← Momentum/Value stale-while-revalidate cache + startup warm-up
 │   ├── test_supervisor_and_decision.py
 │   ├── test_supervisor_integration.py
 │   ├── test_supervisor_resilience.py

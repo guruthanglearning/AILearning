@@ -510,7 +510,8 @@ dotnet restore TorchSharpInspector; dotnet restore TorchSharpInspector.Tests   #
 .\deploy.ps1                      # check prerequisites → restore → build → test → compose build → compose up → wait for health
 .\deploy.ps1 -SkipTests           # faster redeploy
 .\deploy.ps1 -SkipBuild           # skip .NET restore/build/tests (Docker images are still rebuilt with --no-cache)
-./deploy.sh                       # Linux/macOS equivalent
+dotnet build TorchSharpInspector.Tests -c Release    # deploy.sh only, once per fresh checkout (known issue 12)
+./deploy.sh                       # Linux/macOS equivalent (--skip-tests, --skip-build)
 ```
 
 Or with Compose directly:
@@ -568,7 +569,7 @@ docker compose down               # add -v to also delete the Grafana volume
 | 9 | Unit tests don't call `NanoGpt.Core` classes | Model, trainer and data classes have no direct unit coverage |
 | 10 | `deploy.sh` runs with `set -e`, and its health-wait loop increments with `((attempt++))`, which returns a failing status when `attempt` is 0 | `deploy.sh` exits on the first unsuccessful health-wait iteration instead of retrying |
 | 11 | `NanoGptTrainer.TrainAsync` doesn't dispose the `loss` and `logits` returned by `ForwardWithLoss`, and `EvaluateLoss` disposes `loss` but not `logits`. Neither disposes the CPU batch tensors from `GetBatch` (only their `.to(device)` copies are in `using`). | Native tensor memory per step is freed only when the GC finalizes the tensors, so memory use can grow during long runs |
-| 12 | `deploy.ps1` and `deploy.sh` run `dotnet restore` at the project root, which restores only `NanoGpt.sln`, then build `TorchSharpInspector` with `--no-restore` | On a fresh checkout the deploy fails at the inspector build unless `TorchSharpInspector` (and its tests) were restored first |
+| 12 | `deploy.ps1` and `deploy.sh` run `dotnet restore` at the project root, which restores only `NanoGpt.sln`, then build `TorchSharpInspector` with `--no-restore` | On a fresh checkout the deploy fails at the inspector build unless `TorchSharpInspector` (and its tests) were restored first. `deploy.sh` also runs `dotnet test TorchSharpInspector.Tests --no-build` right after building only the inspector app, even with `--skip-tests`, so it also needs the test project built in Release first. |
 
 **Roadmap**
 1. Replace the linear blocks with real transformer blocks: causal multi-head self-attention, MLP, residual connections, pre-LayerNorm and dropout.
@@ -580,5 +581,5 @@ docker compose down               # add -v to also delete the Grafana volume
 7. Add unit tests that exercise `CharacterVocabulary`, `TextDataSource`, `NanoGptLanguageModel` and `NanoGptTrainer` directly.
 8. Fix the `deploy.sh` health-wait loop (for example `attempt=$((attempt + 1))`), and add a `-SkipImageBuild` option for redeploying existing images.
 9. Wrap each training and evaluation step in `torch.NewDisposeScope()` (or dispose `loss`, `logits` and the batch tensors explicitly).
-10. Restore `TorchSharpInspector` and its tests in the deploy scripts (or add both to `NanoGpt.sln`).
+10. Restore and build `TorchSharpInspector` and its tests in the deploy scripts (or add both to `NanoGpt.sln`), and gate `deploy.sh`'s inspector test on `--skip-tests`.
 11. Add a CI workflow (build + test on push).

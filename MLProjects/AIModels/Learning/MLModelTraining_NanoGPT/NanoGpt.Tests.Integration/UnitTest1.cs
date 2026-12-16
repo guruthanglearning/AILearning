@@ -147,6 +147,24 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<Program>>
     }
 
     [Fact]
+    public async Task OpenApi_Should_Mark_Generate_Prompt_Required_And_NonNullable()
+    {
+        // Act
+        var response = await _client.GetAsync("/swagger/v1/swagger.json");
+
+        // Assert: the published contract matches the 400-on-null behavior
+        response.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var schema = doc.RootElement.GetProperty("components").GetProperty("schemas").GetProperty("GenerateRequest");
+
+        Assert.True(schema.TryGetProperty("required", out var required));
+        Assert.Contains("prompt", required.EnumerateArray().Select(e => e.GetString()));
+
+        var prompt = schema.GetProperty("properties").GetProperty("prompt");
+        Assert.False(prompt.TryGetProperty("nullable", out var nullable) && nullable.GetBoolean());
+    }
+
+    [Fact]
     public async Task Generate_Endpoint_Should_Accept_Empty_Prompt()
     {
         // Arrange: the Dashboard sends "" when its prompt box is left empty

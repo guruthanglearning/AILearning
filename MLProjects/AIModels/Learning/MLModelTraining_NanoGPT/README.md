@@ -19,11 +19,11 @@ The source code was restored to `main` from the `copilot/vscode1759508553908` br
 | `dotnet build NanoGpt.sln` (all projects target `net8.0`, TorchSharp-cpu 0.105.1) | Builds, 0 errors, 0 warnings |
 | `NanoGpt.Tests.Unit` | 12/12 passing |
 | `TorchSharpInspector.Tests` (separate project, not in `NanoGpt.sln`) | 9/9 passing |
-| `NanoGpt.Tests.Integration` | 10/10 passing |
+| `NanoGpt.Tests.Integration` | 11/11 passing |
 
 **API contract notes** (both checked by the integration tests):
 - Responses use **camelCase** JSON (`status`, `generatedText`, `trainingLoss`, …), ASP.NET Core's default. The Dashboard reads responses with `JsonNamingPolicy.CamelCase`.
-- `POST /api/generate` requires `prompt` (non-nullable in the OpenAPI schema) and returns **400** if it's `null`. An empty string `""` returns 200 with a generic continuation. The Dashboard sends `""` when the prompt box is left empty.
+- `POST /api/generate` requires `prompt`: the OpenAPI schema (`/swagger/v1/swagger.json`) lists it as required and non-nullable, and the endpoint returns **400** if it's `null`. An empty string `""` returns 200 with a generic continuation. The Dashboard sends `""` when the prompt box is left empty.
 
 `config.json` is required by the tests. It is loaded through `NanoGpt.Core.Configuration.TrainingConfig`, the same type the API and trainer use, with `JsonUnmappedMemberHandling.Disallow`, and the model, optimization and dataset values are compared with the raw JSON. A key renamed on either side fails the test, even where the property's default happens to equal the file's value.
 

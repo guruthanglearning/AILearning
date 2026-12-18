@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: nanogpt
+
+# The prometheus-config and grafana-datasources ConfigMaps and the nanogpt-grafana
+# Secret are created by k8s/deploy.ps1 (from monitoring/ and GRAFANA_ADMIN_PASSWORD),
+# so the monitoring config has a single source shared with docker-compose.yml.
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - nanogpt-api.yaml
+  - nanogpt-dashboard.yaml
+  - torchsharp-inspector.yaml
+  - prometheus.yaml
+  - grafana.yaml
+  - ingress.yaml

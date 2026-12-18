@@ -1,0 +1,62 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nanogpt-dashboard
+  namespace: nanogpt
+  labels:
+    app: nanogpt-dashboard
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nanogpt-dashboard
+  template:
+    metadata:
+      labels:
+        app: nanogpt-dashboard
+    spec:
+      containers:
+        - name: nanogpt-dashboard
+          image: nanogpt-dashboard:k8s
+          imagePullPolicy: Never   # built locally by k8s/deploy.ps1; Docker Desktop shares the image store
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: nanogpt-config
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nanogpt-dashboard
+  namespace: nanogpt
+  labels:
+    app: nanogpt-dashboard
+spec:
+  type: ClusterIP
+  selector:
+    app: nanogpt-dashboard
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

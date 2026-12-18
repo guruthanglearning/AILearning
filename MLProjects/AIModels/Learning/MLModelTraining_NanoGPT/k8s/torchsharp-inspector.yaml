@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: torchsharp-inspector
+  namespace: nanogpt
+  labels:
+    app: torchsharp-inspector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: torchsharp-inspector
+  template:
+    metadata:
+      labels:
+        app: torchsharp-inspector
+    spec:
+      containers:
+        - name: torchsharp-inspector
+          image: torchsharp-inspector:k8s
+          imagePullPolicy: Never   # built locally by k8s/deploy.ps1; Docker Desktop shares the image store
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: nanogpt-config
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          volumeMounts:
+            - name: logs
+              mountPath: /app/logs
+            - name: models
+              mountPath: /app/models
+            - name: reports
+              mountPath: /app/reports
+      volumes:
+        - name: logs
+          emptyDir: {}
+        - name: models
+          emptyDir: {}
+        - name: reports
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: torchsharp-inspector
+  namespace: nanogpt
+  labels:
+    app: torchsharp-inspector
+spec:
+  type: ClusterIP
+  selector:
+    app: torchsharp-inspector
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

@@ -1,0 +1,6 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nanogpt
+  labels:
+    app.kubernetes.io/part-of: nanogpt

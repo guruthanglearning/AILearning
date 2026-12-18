@@ -60,11 +60,12 @@ if (-not $SkipBuild) {
     }
 }
 
-# Deployments that already exist need a restart to pick up rebuilt :k8s images
-$Existing = @(& kubectl --context $Context -n $Namespace get deployments -o name 2>$null)
-
 Write-Host "==> Applying manifests (context $Context)"
 Invoke-Kubectl apply -f (Join-Path $K8sDir "namespace.yaml")
+
+# Deployments that already exist need a restart to pick up rebuilt :k8s images.
+# The namespace exists now, so this query only lists names (empty on a first deploy).
+$Existing = @(Invoke-Kubectl -n $Namespace get deployments -o name)
 
 # Monitoring config comes from the same files docker-compose.yml mounts
 Set-FromDryRun @("configmap", "prometheus-config", "--from-file=prometheus.yml=$(Join-Path $ProjectRoot 'monitoring\prometheus.yml')")

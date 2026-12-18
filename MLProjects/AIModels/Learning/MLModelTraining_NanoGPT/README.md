@@ -58,6 +58,7 @@ This is a learning project, and some parts are deliberately simplified. The tabl
 | TorchSharp Inspector | ⚠️ Partial | Home page, diagnostics, `/health` and `/api/version` work. `/api/inspector/*` endpoints return **500** because their services aren't registered in DI. |
 | Prometheus / Grafana | ⚠️ Config only | Containers and datasource are configured, but no service exposes a Prometheus `/metrics` endpoint and no Grafana dashboards are provisioned. |
 | Docker Compose deployment | ✅ Working | All five services start. The API, dashboard and inspector report `healthy`, and the dashboard container calls the API container via `API_URL`. |
+| Kubernetes deployment | ✅ Working | `k8s/deploy.ps1` deploys all five services to Docker Desktop's cluster (namespace `nanogpt`), exposed through ingress-nginx at `*.nanogpt.local`. |
 | Automated tests | ✅ 32 passing | Unit 12, integration 11, inspector 9 (see [§14.4](#144-testing)) |
 
 ---
@@ -73,9 +74,9 @@ This is a learning project, and some parts are deliberately simplified. The tabl
 | Diagnostics app | ASP.NET Core MVC + Web API controllers |
 | Logging | Serilog (console + daily rolling files) |
 | Testing | xUnit, `Microsoft.AspNetCore.Mvc.Testing` (`WebApplicationFactory`), FluentAssertions, Moq |
-| Containers | Docker, Docker Compose |
+| Containers | Docker, Docker Compose, Kubernetes (Docker Desktop cluster, Kustomize, ingress-nginx) |
 | Monitoring | Prometheus, Grafana |
-| Automation | PowerShell (`build.ps1`, `deploy.ps1`, `scripts/*.ps1`) and Bash (`deploy.sh`) |
+| Automation | PowerShell (`build.ps1`, `deploy.ps1`, `k8s/deploy.ps1`, `scripts/*.ps1`) and Bash (`deploy.sh`) |
 
 NuGet packages restore into the workspace's shared folder, `shared_Environment/dotnet/packages`, set by `Directory.Build.props`.
 
@@ -160,6 +161,38 @@ All containers share the `nanogpt-network` bridge network.
 | `grafana` | `grafana/grafana` | `127.0.0.1:${NANOGPT_GRAFANA_PORT:-3002}→3000` (localhost only) | `grafana-storage` (named volume), provisioning folders |
 
 The API, dashboard and inspector each have a `curl`-based health check (API and dashboard probe `/health`, the inspector `/api/health`), and `docker compose ps` reports them `healthy`. The dashboard's Grafana and Prometheus links come from `GRAFANA_URL` and `PROMETHEUS_URL`, which Compose derives from the same port variables.
+
+### 4.5 Deployment topology (Kubernetes)
+
+`k8s/` deploys the same five services to a local cluster (Docker Desktop by default) in the namespace **`nanogpt`**. The Service names match the Compose service names, so `monitoring/prometheus.yml` and the Grafana datasource work unchanged.
+
+```mermaid
+flowchart LR
+    B["Browser"] -->|"*.nanogpt.local :80"| I["ingress-nginx<br/>nanogpt-ingress"]
+    subgraph NS["namespace nanogpt"]
+        I -->|app| D["nanogpt-dashboard"]
+        I -->|api| A["nanogpt-api"]
+        I -->|inspector| T["torchsharp-inspector"]
+        I -->|grafana| G["grafana"]
+        I -->|prometheus| P["prometheus"]
+        D -->|"API_URL http://nanogpt-api:8080"| A
+        G --> P
+        P -.->|"/metrics (not exported yet)"| A
+    end
+```
+
+| Deployment / Service | Image | Port | Probes | Storage |
+|---|---|---|---|---|
+| `nanogpt-api` | `nanogpt-api:k8s` (built from `./Dockerfile`) | 8080 | `/health` | `emptyDir` for `/app/logs`, `/app/checkpoints` |
+| `nanogpt-dashboard` | `nanogpt-dashboard:k8s` | 8080 | `/health` | — |
+| `torchsharp-inspector` | `torchsharp-inspector:k8s` | 8080 | `/api/health` | `emptyDir` for logs, models, reports |
+| `prometheus` | `prom/prometheus` | 9090 | `/-/ready`, `/-/healthy` | ConfigMap `prometheus-config` |
+| `grafana` | `grafana/grafana` | 3000 | `/api/health` | `emptyDir`; ConfigMap `grafana-datasources`; Secret `nanogpt-grafana` |
+
+- **Images:** built locally with the `:k8s` tag and `imagePullPolicy: Never`. Docker Desktop's cluster uses the local Docker image store, so no registry is needed.
+- **Configuration:** ConfigMap `nanogpt-config` holds `ASPNETCORE_*`, `API_URL=http://nanogpt-api:8080`, and the dashboard's `GRAFANA_URL`/`PROMETHEUS_URL` (the ingress hostnames).
+- **Generated objects:** `k8s/deploy.ps1` creates the `prometheus-config` and `grafana-datasources` ConfigMaps from the `monitoring/` files that Compose also uses. It creates the `nanogpt-grafana` Secret from `GRAFANA_ADMIN_PASSWORD` (default `admin`). No secret is stored in git.
+- **State:** all storage is `emptyDir`. Logs, checkpoints and Grafana's database are lost when a pod is recreated. Train on the host (§7) for checkpoints you want to keep.
 
 ---
 
@@ -403,6 +436,7 @@ MLModelTraining_NanoGPT/
 ├── Dockerfile                       # API image (multi-stage, .NET 8)
 ├── .dockerignore                    # keeps bin/obj/logs/checkpoints out of the API image (also in NanoGpt.Dashboard/, TorchSharpInspector/)
 ├── docker-compose.yml               # api, dashboard, inspector, prometheus (:9091), grafana (:3002)
+├── k8s/                             # Kubernetes: Kustomize manifests, deploy.ps1, add-hosts.ps1 (§4.5, §14.5)
 ├── build.ps1                        # clean → restore → build → test → publish [→ docker]
 ├── deploy.ps1 / deploy.sh           # prerequisites → build → test → compose up → health wait
 ├── test-api.ps1 / simple-test.ps1   # smoke tests against a running API
@@ -445,7 +479,7 @@ Git-ignored runtime folders: `data/*.txt`, `checkpoints/`, `logs/`, `bin/`, `obj
 | Serve the model over HTTP | Minimal API with an OpenAPI contract and health checks |
 | Human-friendly UI | Razor Pages dashboard |
 | Diagnose the ML runtime | TorchSharp Inspector |
-| Repeatable deployment | Multi-stage Dockerfiles, Compose, deploy scripts |
+| Repeatable deployment | Multi-stage Dockerfiles, Compose, Kubernetes manifests, deploy scripts |
 | Quality gates | Unit, integration and inspector test suites |
 
 **Design principles**
@@ -509,7 +543,7 @@ docker run --rm -v "${PWD}:/src:ro" mcr.microsoft.com/dotnet/sdk:8.0 bash -c "cp
 
 ### 14.5 Deployment
 
-The whole stack runs in Docker Compose: API, dashboard, inspector, Prometheus and Grafana.
+The whole stack (API, dashboard, inspector, Prometheus and Grafana) runs in Docker Compose, or in Kubernetes on Docker Desktop (see **Kubernetes** below).
 
 ```powershell
 .\scripts\download_data.ps1      # optional: include the corpus in the API image
@@ -549,7 +583,36 @@ $env:NANOGPT_PROMETHEUS_PORT = "9095"; $env:NANOGPT_GRAFANA_PORT = "3005"; docke
 - A `.dockerignore` in each build context (`.`, `NanoGpt.Dashboard/`, `TorchSharpInspector/`) keeps host `bin/`, `obj/`, `logs/` and similar out of the images.
 - The dashboard exposes `/health`. The API and inspector expose `/health` (the inspector also exposes `/api/health`).
 
-**Grafana credentials:** user `admin`, with the password from the `GRAFANA_ADMIN_PASSWORD` environment variable (default `admin`; Grafana asks you to change it on first login). Grafana reads the variable only when it first creates its database in the `grafana-storage` volume. To change the password later, run `docker compose exec grafana grafana cli admin reset-admin-password <new-password>`.
+**Kubernetes (Docker Desktop)**
+
+Prerequisites: Docker Desktop with Kubernetes enabled (context `docker-desktop`) and the ingress-nginx controller listening on `localhost:80`.
+
+```powershell
+# One-time, from an elevated (Administrator) PowerShell: map *.nanogpt.local to 127.0.0.1
+.\k8s\add-hosts.ps1
+
+.\k8s\deploy.ps1                  # build the :k8s images → ConfigMaps/Secret → kubectl apply -k k8s → restart → wait → verify
+.\k8s\deploy.ps1 -SkipBuild       # redeploy with the existing images
+.\k8s\deploy.ps1 -Context <name>  # another context that can use local images
+.\k8s\deploy.ps1 -Delete          # delete the nanogpt namespace
+
+kubectl --context docker-desktop -n nanogpt get pods
+kubectl --context docker-desktop -n nanogpt logs deploy/nanogpt-api
+```
+
+`deploy.ps1` restarts only the deployments that already existed, because a rebuilt image keeps the same `:k8s` tag. It then waits for every rollout and checks each service through the ingress, retrying for up to 60 s. It exits with an error if a check still fails. It runs on Windows PowerShell 5.1 and PowerShell 7+. On other platforms, build the three images with the same tags, create the two ConfigMaps and the Secret as the script does, and run `kubectl apply -k k8s`.
+
+| URL | Service |
+|---|---|
+| http://app.nanogpt.local | Dashboard |
+| http://api.nanogpt.local/swagger | NanoGPT API |
+| http://inspector.nanogpt.local | TorchSharp Inspector |
+| http://grafana.nanogpt.local | Grafana (`admin` / `GRAFANA_ADMIN_PASSWORD`, default `admin`) |
+| http://prometheus.nanogpt.local | Prometheus |
+
+The Compose stack and the Kubernetes deployment can run at the same time: Compose uses host ports, and Kubernetes is reached only through the ingress on port 80.
+
+**Grafana credentials (Compose):** user `admin`, with the password from the `GRAFANA_ADMIN_PASSWORD` environment variable (default `admin`; Grafana asks you to change it on first login). Grafana reads the variable only when it first creates its database in the `grafana-storage` volume. To change the password later, run `docker compose exec grafana grafana cli admin reset-admin-password <new-password>`.
 
 ### 14.6 Monitoring and logging
 

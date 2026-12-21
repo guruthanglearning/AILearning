@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
@@ -159,7 +160,9 @@ public partial class BuildChecker : IBuildChecker
             var result = ReadRestore(restoreOut, restore);
             if (result is null)
             {
-                CopyRestoreOutputs(restoreSrc, src, projects);
+                var untrusted = CopyRestoreOutputs(restoreSrc, src, projects);
+                if (untrusted is not null)
+                    return BuildCheckResult.Skipped($"{untrusted}, so the project wasn't built") with { Target = SolutionName, Duration = stopwatch.Elapsed };
                 OpenToContainer(root, [src], []);
                 var test = await RunContainerAsync(daemon, packages, sessionId, attempt, "test", ct);
                 result = ReadBuildAndTests(outDir, test, expectTests);
@@ -215,34 +218,169 @@ public partial class BuildChecker : IBuildChecker
         foreach (var file in Directory.EnumerateFiles(folder, "*", options)) File.SetUnixFileMode(file, files);
     }
 
+    /// <summary>The NuGet package folder inside the containers, where the check's package volume is mounted.</summary>
+    public const string ContainerPackageFolder = "/root/.nuget/packages/";
+
     /// <summary>
-    /// Copies what NuGet restore writes into each project's <c>obj/</c> (<c>project.assets.json</c>, the
-    /// <c>.nuget.g.props/.targets</c> imports, the cache and dgspec) from the restore copy into the project that's
-    /// built. Nothing else crosses over: only those names, only plain files within the report size limit, and
-    /// nothing reached through a link the restore container could have made.
+    /// Copies what a <c>--no-restore</c> build needs from each project's <c>obj/</c> in the restore copy into the
+    /// project that's built: <c>project.assets.json</c> and the <c>.nuget.g.props/.targets</c> imports. They come
+    /// from a container that had the network, so they're untrusted: only those names, only plain files within
+    /// the report size limit, nothing reached through a link, and each must look exactly like what NuGet writes
+    /// (<see cref="NuGetImportProblem"/>, <see cref="AssetsProblem"/>). Returns what was wrong, before anything is
+    /// copied, or null when everything was copied.
     /// </summary>
-    public static void CopyRestoreOutputs(string from, string to, IEnumerable<string> projects)
+    public static string? CopyRestoreOutputs(string from, string to, IEnumerable<string> projects)
     {
         var fromRoot = Path.GetFullPath(from);
+        var copies = new List<(FileInfo File, string Target)>();
         foreach (var dir in projects.Select(p => Path.GetDirectoryName(p.Replace('\\', '/')) ?? string.Empty).Distinct())
         {
             var obj = Path.GetFullPath(Path.Combine(fromRoot, dir, "obj"));
-            if (!Directory.Exists(obj) || LinkOnTheWay(fromRoot, obj)) continue;
+            if (!Directory.Exists(obj)) continue;
+            if (LinkOnTheWay(fromRoot, obj)) return $"restore left a link at {dir}/obj";
             foreach (var file in new DirectoryInfo(obj).EnumerateFiles())
             {
-                if (!IsRestoreOutput(file.Name) || !IsPlainFile(file) || file.Length > MaxReportBytes) continue;
-                var target = Path.Combine(to, dir, "obj");
-                Directory.CreateDirectory(target);
-                file.CopyTo(Path.Combine(target, file.Name), overwrite: true);
+                if (!IsRestoreOutput(file.Name)) continue;
+                var name = $"{dir}/obj/{file.Name}".TrimStart('/');
+                if (!IsPlainFile(file) || file.Length > MaxReportBytes) return $"restore wrote {name} as something other than a plain file of a sensible size";
+                var text = File.ReadAllText(file.FullName);
+                var problem = file.Name == "project.assets.json" ? AssetsProblem(text, dir) : NuGetImportProblem(text);
+                if (problem is not null) return $"restore wrote {name}, which doesn't look like NuGet's ({problem})";
+                copies.Add((file, Path.Combine(to, dir, "obj", file.Name)));
             }
         }
+        foreach (var (file, target) in copies)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            file.CopyTo(target, overwrite: true);
+        }
+        return null;
     }
 
     private static bool IsRestoreOutput(string name) =>
-        name is "project.assets.json" or "project.nuget.cache"
-        || name.EndsWith(".nuget.dgspec.json", StringComparison.Ordinal)
+        name == "project.assets.json"
         || name.EndsWith(".nuget.g.props", StringComparison.Ordinal)
         || name.EndsWith(".nuget.g.targets", StringComparison.Ordinal);
+
+    private static readonly XNamespace MsBuild = "http://schemas.microsoft.com/developer/msbuild/2003";
+
+    private static readonly HashSet<string> NuGetProperties = new(StringComparer.Ordinal)
+        { "RestoreSuccess", "RestoreTool", "ProjectAssetsFile", "NuGetPackageRoot", "NuGetPackageFolders", "NuGetProjectStyle", "NuGetToolVersion" };
+
+    [GeneratedRegex(@"^Pkg[A-Za-z0-9_]+$")]
+    private static partial Regex PackagePathProperty();
+
+    /// <summary>
+    /// Why a <c>.nuget.g.props/.targets</c> file isn't what NuGet writes, or null when it is. Allowed: groups with
+    /// conditions; NuGet's own properties and <c>Pkg*</c> package paths, as plain text; <c>SourceRoot</c> items;
+    /// and imports of <c>$(NuGetPackageRoot)</c> followed by a relative path. Nothing that MSBuild would run or
+    /// that points the build elsewhere (a property function, an item transform, another property such as
+    /// <c>CustomBeforeMicrosoftCommonTargets</c>, an import from outside the package folder).
+    /// </summary>
+    public static string? NuGetImportProblem(string xml)
+    {
+        XDocument doc;
+        try
+        {
+            doc = XDocument.Load(XmlReader.Create(new StringReader(xml), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null }));
+        }
+        catch (XmlException)
+        {
+            return "not XML";
+        }
+        if (xml.Contains("$([", StringComparison.Ordinal) || xml.Contains("@(", StringComparison.Ordinal) || xml.Contains("%(", StringComparison.Ordinal))
+            return "a property function or item transform";
+        var project = doc.Root!;
+        if (project.Name != MsBuild + "Project" || project.Attributes().Any(a => !a.IsNamespaceDeclaration && a.Name != "ToolsVersion"))
+            return "not a plain <Project>";
+        foreach (var group in project.Elements())
+        {
+            if (group.Attributes().Any(a => a.Name != "Condition")) return $"an attribute on <{group.Name.LocalName}>";
+            foreach (var item in group.Elements())
+            {
+                if (item.HasElements) return $"nested elements in <{item.Name.LocalName}>";
+                var name = item.Name.LocalName;
+                var problem = group.Name.LocalName switch
+                {
+                    "PropertyGroup" when !NuGetProperties.Contains(name) && !PackagePathProperty().IsMatch(name) => $"the property {name}",
+                    "PropertyGroup" when item.Attributes().Any(a => a.Name != "Condition") => $"an attribute on {name}",
+                    "PropertyGroup" when name == "ProjectAssetsFile" && item.Value != "$(MSBuildThisFileDirectory)project.assets.json" => "a moved assets file",
+                    "PropertyGroup" => null,
+                    "ItemGroup" when name != "SourceRoot" || item.Attributes().Any(a => a.Name != "Include" && a.Name != "Condition") => $"the item {name}",
+                    "ItemGroup" => null,
+                    "ImportGroup" when name != "Import" || item.Attributes().Any(a => a.Name != "Project" && a.Name != "Condition") => $"<{name}> in an ImportGroup",
+                    "ImportGroup" when !IsPackageImport((string?)item.Attribute("Project")) => $"an import of {(string?)item.Attribute("Project")}",
+                    "ImportGroup" => null,
+                    _ => $"<{group.Name.LocalName}>"
+                };
+                if (problem is not null) return problem;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>A referenced .csproj, relative to the referencing project's folder, that stays inside the project.</summary>
+    private static bool IsProjectInside(string projectDir, string path)
+    {
+        if (!path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) || path.StartsWith('/') || path.StartsWith('\\') || path.Contains(':'))
+            return false;
+        var segments = new List<string>();
+        foreach (var segment in $"{projectDir}/{path}".Split('/', '\\'))
+        {
+            if (segment is "" or ".") continue;
+            if (segment != "..") segments.Add(segment);
+            else if (segments.Count == 0) return false;
+            else segments.RemoveAt(segments.Count - 1);
+        }
+        return true;
+    }
+
+    private static bool IsPackageImport(string? path)
+    {
+        const string root = "$(NuGetPackageRoot)";
+        if (path is null || !path.StartsWith(root, StringComparison.Ordinal)) return false;
+        var rest = path[root.Length..];
+        return rest.Length > 0 && !rest.Contains("$(", StringComparison.Ordinal) && IsPlainRelative(rest);
+    }
+
+    /// <summary>A relative path that stays where it starts: not rooted, no <c>..</c> segment, no drive or colon.</summary>
+    private static bool IsPlainRelative(string path) =>
+        !path.StartsWith('/') && !path.StartsWith('\\') && !path.Contains(':')
+        && !path.Split('/', '\\').Any(segment => segment == "..");
+
+    /// <summary>
+    /// Why a <c>project.assets.json</c> isn't what NuGet writes for this check, or null when it is: JSON whose only
+    /// package folder is the container's own (<see cref="ContainerPackageFolder"/>), whose package library paths are
+    /// relative paths inside it, and whose project libraries (project references) are <c>.csproj</c> files inside
+    /// the project, resolved from <paramref name="projectDir"/> (the referencing project's folder, relative).
+    /// </summary>
+    public static string? AssetsProblem(string json, string projectDir)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var rootElement = doc.RootElement;
+            if (rootElement.ValueKind != JsonValueKind.Object) return "not a JSON object";
+            if (!rootElement.TryGetProperty("packageFolders", out var folders) || folders.ValueKind != JsonValueKind.Object
+                || folders.EnumerateObject().Select(f => f.Name).ToList() is not [ContainerPackageFolder])
+                return $"a package folder other than {ContainerPackageFolder}";
+            if (rootElement.TryGetProperty("libraries", out var libraries) && libraries.ValueKind == JsonValueKind.Object)
+                foreach (var library in libraries.EnumerateObject())
+                {
+                    if (library.Value.ValueKind != JsonValueKind.Object || !library.Value.TryGetProperty("path", out var path)) continue;
+                    if (path.ValueKind != JsonValueKind.String) return $"the library path of {library.Name}";
+                    var isProject = library.Value.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
+                                    && type.GetString() == "project";
+                    if (isProject ? !IsProjectInside(projectDir, path.GetString()!) : !IsPlainRelative(path.GetString()!))
+                        return $"the library path of {library.Name}";
+                }
+            return null;
+        }
+        catch (JsonException)
+        {
+            return "not JSON";
+        }
+    }
 
     /// <summary>Whether any folder from just below <paramref name="root"/> down to <paramref name="path"/> is a link.</summary>
     private static bool LinkOnTheWay(string root, string path)
@@ -268,9 +406,10 @@ public partial class BuildChecker : IBuildChecker
     public static string Fingerprint(IEnumerable<ProjectFile> files)
     {
         using var sha = SHA256.Create();
-        foreach (var file in files.Where(f => IsBuildInput(f.Path)).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase))
+        // Paths as written, casing included: on a case-sensitive file system App.csproj and app.csproj differ
+        foreach (var file in files.Where(f => IsBuildInput(f.Path)).OrderBy(f => f.Path, StringComparer.Ordinal))
         {
-            var bytes = Encoding.UTF8.GetBytes(file.Path.ToLowerInvariant() + "\0" + file.Content + "\0");
+            var bytes = Encoding.UTF8.GetBytes(file.Path + "\0" + file.Content + "\0");
             sha.TransformBlock(bytes, 0, bytes.Length, null, 0);
         }
         sha.TransformFinalBlock([], 0, 0);
@@ -752,18 +891,35 @@ public partial class BuildChecker : IBuildChecker
         if (!Directory.Exists(folder) || IsLink(folder) || IsLink(Path.GetDirectoryName(Path.GetFullPath(folder))!)) yield break;
         long totalBytes = 0;
 
+        // Not IgnoreInaccessible: a folder that can't be listed may hold a report, so it's reported as one lost
         var options = new EnumerationOptions
         {
             RecurseSubdirectories = true,
             MaxRecursionDepth = 6,
             AttributesToSkip = FileAttributes.ReparsePoint,
-            IgnoreInaccessible = true
+            IgnoreInaccessible = false
         };
         var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxReportBytes };
 
         var count = 0;
-        foreach (var file in Directory.EnumerateFiles(folder, pattern, options))
+        using var files = Directory.EnumerateFiles(folder, pattern, options).GetEnumerator();
+        while (true)
         {
+            string file;
+            try
+            {
+                if (!files.MoveNext()) break;
+                file = files.Current;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                file = string.Empty;
+            }
+            if (file.Length == 0)
+            {
+                yield return null;
+                yield break;
+            }
             if (Path.GetRelativePath(folder, file).Replace('\\', '/').Split('/').Contains("In")) continue;
             if (++count > MaxReports)
             {

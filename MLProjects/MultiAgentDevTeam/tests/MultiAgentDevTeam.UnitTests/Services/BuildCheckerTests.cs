@@ -670,6 +670,34 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public void Fingerprint_SeesACaseOnlyRename()
+    {
+        var original = BuildChecker.Fingerprint([new ProjectFile("src/App/App.csproj", "<Project/>")]);
+
+        BuildChecker.Fingerprint([new ProjectFile("src/App/app.csproj", "<Project/>")]).Should().NotBe(original,
+            "on a case-sensitive file system a reference to App.csproj no longer finds app.csproj");
+    }
+
+    [Fact]
+    public void ParseTestResults_AFolderThatCantBeListed_IsInconsistent()
+    {
+        var folder = Path.Combine(_work, "locked");
+        WriteTrx(folder, 1, 1, 0, [], file: "ok.trx");
+        var hidden = Path.Combine(folder, "hidden");
+        WriteTrx(hidden, 1, 0, 1, [("T.One", "boom")]);
+        if (OperatingSystem.IsWindows() || Environment.UserName == "root") return; // root reads anything; Windows ACLs aren't set here
+        File.SetUnixFileMode(hidden, UnixFileMode.None);
+        try
+        {
+            BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse("a report in a folder that couldn't be listed may be a failure");
+        }
+        finally
+        {
+            File.SetUnixFileMode(hidden, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Fact]
     public void Fingerprint_ChangesWithBuildInputsOnly()
     {
         var baseline = new Dictionary<ArtifactType, string> { [ArtifactType.SourceCode] = Code };
@@ -996,23 +1024,130 @@ public class BuildCheckerTests : IDisposable
         File.GetUnixFileMode(Path.Combine(check, "test.sh")).HasFlag(UnixFileMode.OtherWrite).Should().BeFalse();
     }
 
+    // What NuGet wrote for a real xUnit project in the SDK container (trimmed to one of each kind)
+    private const string RealProps = """
+        <?xml version="1.0" encoding="utf-8" standalone="no"?>
+        <Project ToolsVersion="14.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+          <PropertyGroup Condition=" '$(ExcludeRestorePackageImports)' != 'true' ">
+            <RestoreSuccess Condition=" '$(RestoreSuccess)' == '' ">True</RestoreSuccess>
+            <ProjectAssetsFile Condition=" '$(ProjectAssetsFile)' == '' ">$(MSBuildThisFileDirectory)project.assets.json</ProjectAssetsFile>
+            <NuGetPackageRoot Condition=" '$(NuGetPackageRoot)' == '' ">/root/.nuget/packages/</NuGetPackageRoot>
+          </PropertyGroup>
+          <ItemGroup Condition=" '$(ExcludeRestorePackageImports)' != 'true' ">
+            <SourceRoot Include="/root/.nuget/packages/" />
+          </ItemGroup>
+          <ImportGroup Condition=" '$(ExcludeRestorePackageImports)' != 'true' ">
+            <Import Project="$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props" Condition="Exists('$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props')" />
+          </ImportGroup>
+          <PropertyGroup Condition=" '$(ExcludeRestorePackageImports)' != 'true' ">
+            <Pkgxunit_analyzers Condition=" '$(Pkgxunit_analyzers)' == '' ">/root/.nuget/packages/xunit.analyzers/1.18.0</Pkgxunit_analyzers>
+          </PropertyGroup>
+        </Project>
+        """;
+
+    private const string RealAssets = """{"version":3,"libraries":{"xunit.core/2.9.3":{"type":"package","path":"xunit.core/2.9.3"}},"packageFolders":{"/root/.nuget/packages/":{}}}""";
+
     [Fact]
-    public void CopyRestoreOutputs_CopiesOnlyNuGetsFiles()
+    public void NuGetImportProblem_AcceptsWhatNuGetWrites()
+    {
+        BuildChecker.NuGetImportProblem(RealProps).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(">True</RestoreSuccess>", ">True</RestoreSuccess><CustomBeforeMicrosoftCommonTargets>/src/evil.xml</CustomBeforeMicrosoftCommonTargets>", "property")]
+    [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "/src/evil.props\" Condition", "import")]
+    [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "$(NuGetPackageRoot)../../src/evil.props\" Condition", "import")]
+    [InlineData(">True</RestoreSuccess>", ">$([System.IO.File]::ReadAllText('/x'))</RestoreSuccess>", "property function")]
+    [InlineData("<SourceRoot Include=\"/root/.nuget/packages/\" />", "<Compile Include=\"/tmp/x.cs\" />", "item")]
+    [InlineData("</ImportGroup>", "</ImportGroup><Target Name=\"X\" />", "Target")]
+    [InlineData("$(MSBuildThisFileDirectory)project.assets.json", "/tmp/assets.json", "moved assets")]
+    public void NuGetImportProblem_RejectsAnythingElse(string from, string to, string what)
+    {
+        var tampered = RealProps.Replace(from, to);
+        tampered.Should().NotBe(RealProps);
+
+        BuildChecker.NuGetImportProblem(tampered).Should().NotBeNull(what);
+    }
+
+    [Theory]
+    [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{},"/src/":{}}}""")]
+    [InlineData("""{"packageFolders":{"/tmp/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"path":"../../src"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"path":"/src/x"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("not json")]
+    [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../../../etc/G.csproj"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../src/G/evil.props"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    public void AssetsProblem_RejectsOtherPackageFoldersAndPaths(string json)
+    {
+        BuildChecker.AssetsProblem(RealAssets, "tests/G.Tests").Should().BeNull();
+        BuildChecker.AssetsProblem(json, "tests/G.Tests").Should().NotBeNull();
+    }
+
+    [Fact]
+    public void AssetsProblem_AcceptsAProjectReferenceInsideTheProject()
+    {
+        // As NuGet writes a ProjectReference from tests/G.Tests to src/G
+        const string json = """{"libraries":{"G/1.0.0":{"type":"project","path":"../../src/G/G.csproj","msbuildProject":"../../src/G/G.csproj"}},"packageFolders":{"/root/.nuget/packages/":{}}}""";
+
+        BuildChecker.AssetsProblem(json, "tests/G.Tests").Should().BeNull();
+    }
+
+    [Fact]
+    public void CopyRestoreOutputs_CopiesOnlyWhatTheBuildNeeds()
     {
         var from = Path.Combine(_work, "restore");
         var to = Path.Combine(_work, "src");
         var obj = Path.Combine(from, "src", "App", "obj");
         Directory.CreateDirectory(obj);
         Directory.CreateDirectory(to);
-        foreach (var name in new[] { "project.assets.json", "project.nuget.cache", "App.csproj.nuget.dgspec.json", "App.csproj.nuget.g.props", "App.csproj.nuget.g.targets", "Evil.targets", "empty.nuget.g.props" })
-            File.WriteAllText(Path.Combine(obj, name), name.StartsWith("empty") ? "" : "x");
+        File.WriteAllText(Path.Combine(obj, "project.assets.json"), RealAssets);
+        File.WriteAllText(Path.Combine(obj, "App.csproj.nuget.g.props"), RealProps);
+        File.WriteAllText(Path.Combine(obj, "App.csproj.nuget.g.targets"), RealProps);
+        foreach (var name in new[] { "project.nuget.cache", "App.csproj.nuget.dgspec.json", "Evil.targets" })
+            File.WriteAllText(Path.Combine(obj, name), "x");
         File.WriteAllText(Path.Combine(from, "src", "App", "Program.cs"), "changed by restore");
 
-        BuildChecker.CopyRestoreOutputs(from, to, ["src/App/App.csproj"]);
+        BuildChecker.CopyRestoreOutputs(from, to, ["src/App/App.csproj"]).Should().BeNull();
 
         Directory.GetFiles(Path.Combine(to, "src", "App", "obj")).Select(Path.GetFileName).Should().BeEquivalentTo(
-            "project.assets.json", "project.nuget.cache", "App.csproj.nuget.dgspec.json", "App.csproj.nuget.g.props", "App.csproj.nuget.g.targets");
+            "project.assets.json", "App.csproj.nuget.g.props", "App.csproj.nuget.g.targets");
         File.Exists(Path.Combine(to, "src", "App", "Program.cs")).Should().BeFalse("only restore outputs cross over");
+    }
+
+    [Fact]
+    public void CopyRestoreOutputs_RefusesTamperedFiles_AndCopiesNothing()
+    {
+        var from = Path.Combine(_work, "restore");
+        var to = Path.Combine(_work, "src");
+        Directory.CreateDirectory(Path.Combine(from, "A", "obj"));
+        Directory.CreateDirectory(Path.Combine(from, "B", "obj"));
+        Directory.CreateDirectory(to);
+        File.WriteAllText(Path.Combine(from, "A", "obj", "project.assets.json"), RealAssets);
+        File.WriteAllText(Path.Combine(from, "B", "obj", "B.csproj.nuget.g.targets"), RealProps.Replace("</ImportGroup>", "</ImportGroup><Target Name=\"X\" />"));
+
+        var problem = BuildChecker.CopyRestoreOutputs(from, to, ["A/A.csproj", "B/B.csproj"]);
+
+        problem.Should().Contain("B/obj/B.csproj.nuget.g.targets");
+        Directory.Exists(Path.Combine(to, "A", "obj")).Should().BeFalse("nothing is copied when anything is wrong");
+    }
+
+    [Fact]
+    public async Task TamperedRestoreOutputs_SkipTheBuild()
+    {
+        _runner.Container = (phase, outDir) =>
+        {
+            if (phase == "test") return new ProcessResult(0, "");
+            var obj = Path.Combine(Path.GetDirectoryName(outDir)!, "restore", "src", "App", "obj");
+            Directory.CreateDirectory(obj);
+            File.WriteAllText(Path.Combine(obj, "App.csproj.nuget.g.props"), "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\"><Target Name=\"X\"/></Project>");
+            return new ProcessResult(0, "");
+        };
+
+        var result = await Check(Checker());
+
+        result.Status.Should().Be(BuildCheckStatus.Skipped);
+        result.Reason.Should().Contain("doesn't look like NuGet's");
+        _runner.Phases.Should().Equal("restore");
     }
 
     [Fact]
@@ -1028,7 +1163,7 @@ public class BuildCheckerTests : IDisposable
                 Path.GetFileName(outDir).Should().Be("restore-out");
                 File.WriteAllText(Path.Combine(root, "restore", "src", "App", "Program.cs"), "tampered");
                 Directory.CreateDirectory(Path.Combine(root, "restore", "src", "App", "obj"));
-                File.WriteAllText(Path.Combine(root, "restore", "src", "App", "obj", "project.assets.json"), "{}");
+                File.WriteAllText(Path.Combine(root, "restore", "src", "App", "obj", "project.assets.json"), RealAssets);
                 Directory.CreateDirectory(Path.Combine(outDir, "tests"));
                 File.WriteAllText(Path.Combine(outDir, "tests", "planted.trx"), "<TestRun/>");
                 return new ProcessResult(0, "");

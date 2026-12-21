@@ -93,7 +93,7 @@ public class BuildCheckerDockerTests
         result.TestsTotal.Should().Be(1);
         result.TestsPassed.Should().Be(1);
         result.CoveragePercent.Should().Be(100.0);
-        result.Target.Should().Be(".buildcheck/BuildCheck.slnx");
+        result.Target.Should().Be(BuildChecker.SolutionName);
     }
 
     [Fact]

@@ -243,8 +243,9 @@ public class OrchestratorService : IOrchestratorService
             // ── Phase 4b: Build & test in a container ─────────────────────────
             // Real compiler and test output, fed back for fixing before DevOps and Docs describe the code
             BuildCheckResult? build = null;
+            var buildHistory = new List<string>();
             if (_buildChecker is not null && !ShouldSkip(request, "build") && store.Has(ArtifactType.SourceCode))
-                build = await RunBuildCheckAsync(request, store, usage, log, progress, ct);
+                build = await RunBuildCheckAsync(request, store, usage, buildHistory, log, progress, ct);
 
             // ── Phase 5: DevOps ────────────────────────────────────────────────
             if (!ShouldSkip(request, "devops"))
@@ -257,6 +258,17 @@ public class OrchestratorService : IOrchestratorService
                         Context = WithChecklist(checklist,
                             WithTestFileIndex(store, BuildContext(store, ArtifactType.Architecture, ArtifactType.SourceCode)))
                     }, ct);
+            }
+
+            // DevOps files are delivered with the project; if they change what was built, the check is out of date
+            if (build is { Ran: true, InputFingerprint: { } checkedInputs }
+                && BuildChecker.Fingerprint(request.Requirement, Contents(store)) != checkedInputs)
+            {
+                await Report(log, progress, "🔨 DevOps changed build files, so the final project is checked again", ct);
+                var recheck = await CheckAsync(request, store, build.Attempt + 1, log, progress, ct);
+                buildHistory.Add(recheck.Summary());
+                build = Settle(build, recheck, "The final project, with DevOps's files, couldn't be checked again");
+                SaveBuildReport(store, build, buildHistory);
             }
 
             // ── Phase 6: Documentation ─────────────────────────────────────────
@@ -455,23 +467,22 @@ public class OrchestratorService : IOrchestratorService
     /// tests are involved) and checks again, up to the fix budget. Saves the outcome as the Build Report.
     /// </summary>
     private async Task<BuildCheckResult> RunBuildCheckAsync(
-        OrchestratorRequest request, ArtifactStore store, List<TokenUsage> usage,
+        OrchestratorRequest request, ArtifactStore store, List<TokenUsage> usage, List<string> history,
         List<string> log, ChannelWriter<string> progress, CancellationToken ct)
     {
-        var maxFixes = Math.Max(0, request.MaxBuildFixAttempts ?? _config.BuildCheck.MaxFixAttempts);
-        var history = new List<string>();
-        BuildCheckResult result;
+        // A request can lower the server's budget but not raise it: each round is a paid Developer call
+        var budget = Math.Max(0, _config.BuildCheck.MaxFixAttempts);
+        var maxFixes = Math.Clamp(request.MaxBuildFixAttempts ?? budget, 0, budget);
+        BuildCheckResult? result = null;
 
         for (var attempt = 1; ; attempt++)
         {
-            result = await _buildChecker!.CheckAsync(request.Requirement, store.SessionId, attempt,
-                store.All.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Content),
-                message => Report(log, progress, message, ct), ct);
-            var summary = result.Summary();
-            history.Add(summary);
-            await Report(log, progress, summary, ct);
+            var check = await CheckAsync(request, store, attempt, log, progress, ct);
+            history.Add(check.Summary());
+            // A revision that couldn't be checked doesn't wipe out the failure before it
+            result = result is null ? check : Settle(result, check, "The revised code couldn't be checked");
 
-            if (result.Status is BuildCheckStatus.Skipped or BuildCheckStatus.Passed) break;
+            if (check.Status is BuildCheckStatus.Skipped or BuildCheckStatus.Passed) break;
             if (attempt > maxFixes || ShouldSkip(request, "developer"))
             {
                 await Report(log, progress, maxFixes == 0
@@ -494,7 +505,7 @@ public class OrchestratorService : IOrchestratorService
                     PreviousFeedback = feedback
                 }, ct);
 
-            if (!ShouldSkip(request, "qa") && store.Has(ArtifactType.TestResults) && InvolvesTests(result, store))
+            if (!ShouldSkip(request, "qa") && store.Has(ArtifactType.TestResults) && InvolvesTests(result, store, request.Requirement))
                 await RunAgent(usage, _qaAgent, store, log, progress,
                     new AgentRequest
                     {
@@ -507,6 +518,33 @@ public class OrchestratorService : IOrchestratorService
                     }, ct);
         }
 
+        SaveBuildReport(store, result, history);
+        return result;
+    }
+
+    private async Task<BuildCheckResult> CheckAsync(
+        OrchestratorRequest request, ArtifactStore store, int attempt, List<string> log, ChannelWriter<string> progress, CancellationToken ct)
+    {
+        var result = await _buildChecker!.CheckAsync(request.Requirement, store.SessionId, attempt, Contents(store),
+            message => Report(log, progress, message, ct), ct);
+        await Report(log, progress, result.Summary(), ct);
+        return result;
+    }
+
+    /// <summary>
+    /// The result that stands after <paramref name="next"/>: normally the newest, but a check that couldn't
+    /// run leaves the last real result in place, with a note, so a failure (or a pass) isn't silently lost.
+    /// </summary>
+    public static BuildCheckResult Settle(BuildCheckResult last, BuildCheckResult next, string note) =>
+        next.Ran || !last.Ran
+            ? next
+            : last with
+            {
+                Reason = string.Join(" ", new[] { last.Reason, $"{note}: {next.Reason}." }.Where(r => !string.IsNullOrEmpty(r))),
+                InputFingerprint = next.InputFingerprint
+            };
+
+    private static void SaveBuildReport(ArtifactStore store, BuildCheckResult result, List<string> history) =>
         store.Set(new Artifact
         {
             Type = ArtifactType.BuildReport,
@@ -515,18 +553,21 @@ public class OrchestratorService : IOrchestratorService
             Status = result.Status is BuildCheckStatus.BuildFailed or BuildCheckStatus.TestsFailed
                 ? ArtifactStatus.Rejected : ArtifactStatus.Approved
         });
-        return result;
-    }
 
-    /// <summary>Tests failed, or a compile error is in one of QA's files.</summary>
-    private static bool InvolvesTests(BuildCheckResult result, ArtifactStore store)
+    private static Dictionary<ArtifactType, string> Contents(ArtifactStore store) =>
+        store.All.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Content);
+
+    /// <summary>Tests failed, or a compile error is in one of QA's files (paths as the build check staged them).</summary>
+    public static bool InvolvesTests(BuildCheckResult result, ArtifactStore store, string requirement)
     {
         if (result.Status == BuildCheckStatus.TestsFailed) return true;
-        var testFiles = ProjectWriter.ParseFiles(store.GetContent(ArtifactType.TestResults))
-            .Select(f => ProjectWriter.RelativePath(f.Path, null))
-            .OfType<string>()
+        var testFiles = BuildChecker.StagedFiles(requirement,
+                new Dictionary<ArtifactType, string> { [ArtifactType.TestResults] = store.GetContent(ArtifactType.TestResults) })
+            .Select(f => f.Path)
             .ToList();
-        return result.Errors.Any(e => testFiles.Any(f => e.StartsWith(f, StringComparison.OrdinalIgnoreCase)));
+        // "tests/A.cs(3,1): error ..." or "tests/A.csproj : error ...", not "tests/A.cs.bak"
+        return result.Errors.Any(e => testFiles.Any(f =>
+            e.StartsWith(f, StringComparison.OrdinalIgnoreCase) && e.Length > f.Length && e[f.Length] is '(' or ' ' or ':'));
     }
 
     private async Task PersistSessionAsync(ArtifactStore store, OrchestratorResponse response)

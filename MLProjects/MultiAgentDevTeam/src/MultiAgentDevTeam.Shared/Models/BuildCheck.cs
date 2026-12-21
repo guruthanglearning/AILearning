@@ -43,6 +43,11 @@ public record BuildCheckResult
     public int TestsPassed { get; init; }
     public int TestsFailed { get; init; }
     public int TestsSkipped { get; init; }
+
+    /// <summary>Tests that actually ran: found and not skipped.</summary>
+    public int TestsExecuted => Math.Max(TestsTotal - TestsSkipped, 0);
+
+    /// <summary>The failing tests, at most <see cref="MaxListed"/>; <see cref="TestsFailed"/> has the full count.</summary>
     public List<FailedTest> FailedTests { get; init; } = new();
 
     /// <summary>Line coverage measured by coverlet, 0-100; null when it couldn't be measured.</summary>
@@ -52,6 +57,10 @@ public record BuildCheckResult
 
     [JsonIgnore]
     public bool Ran => Status != BuildCheckStatus.Skipped;
+
+    /// <summary>A hash of the build inputs that were checked, so a later change to them can be spotted.</summary>
+    [JsonIgnore]
+    public string? InputFingerprint { get; init; }
 
     public static BuildCheckResult Skipped(string reason) => new() { Status = BuildCheckStatus.Skipped, Reason = reason };
 
@@ -72,11 +81,12 @@ public record BuildCheckResult
 
     private string TestLine()
     {
-        if (TestsTotal == 0)
-            return Status == BuildCheckStatus.TestsFailed ? $"tests failed: {Reason ?? "no results"}" : "no tests ran";
+        if (TestsExecuted == 0)
+            return Reason is not null ? $"tests: {Reason}" : TestsTotal == 0 ? "no tests ran" : $"no tests ran (all {TestsTotal} skipped)";
         var line = $"tests {TestsPassed}/{TestsTotal} passed";
         if (TestsFailed > 0) line += $" ({TestsFailed} failed)";
-        if (Reason is not null && Status == BuildCheckStatus.TestsFailed) line += $" — {Reason}";
+        if (TestsSkipped > 0) line += $" ({TestsSkipped} skipped)";
+        if (Reason is not null) line += $" — {Reason}";
         return line;
     }
 
@@ -114,7 +124,7 @@ public record BuildCheckResult
         sb.AppendLine($"| Status | {StatusText()} |");
         if (Target is not null) sb.AppendLine($"| Built | `{Target}` |");
         sb.AppendLine($"| Build | {(Status == BuildCheckStatus.BuildFailed ? "❌ failed" : "✅ succeeded")} |");
-        sb.AppendLine($"| Tests | {(Status == BuildCheckStatus.BuildFailed ? "not run" : TestsTotal == 0 ? "none ran" : $"{TestsPassed} passed, {TestsFailed} failed, {TestsSkipped} skipped of {TestsTotal}")} |");
+        sb.AppendLine($"| Tests | {(Status == BuildCheckStatus.BuildFailed ? "not run" : TestsExecuted == 0 ? "none ran" : $"{TestsPassed} passed, {TestsFailed} failed, {TestsSkipped} skipped of {TestsTotal}")} |");
         sb.AppendLine($"| Line coverage | {(CoveragePercent is { } c ? Percent(c) : "not measured")} |");
         sb.AppendLine($"| Checks run | {Attempt} |");
         AppendDetails(sb);
@@ -139,7 +149,7 @@ public record BuildCheckResult
 
     private void AppendDetails(StringBuilder sb)
     {
-        if (Reason is not null && Status != BuildCheckStatus.Passed)
+        if (Reason is not null)
         {
             sb.AppendLine();
             sb.AppendLine($"Note: {Reason}");
@@ -153,7 +163,7 @@ public record BuildCheckResult
         if (FailedTests.Count > 0)
         {
             sb.AppendLine();
-            sb.AppendLine($"## Failing tests ({TestsFailed} of {TestsTotal})");
+            sb.AppendLine($"## Failing tests ({TestsFailed} of {TestsTotal}{(FailedTests.Count < TestsFailed ? $", first {FailedTests.Count} shown" : "")})");
             foreach (var t in FailedTests) sb.AppendLine($"- **{t.Name}**: {t.Message}");
         }
     }

@@ -42,11 +42,30 @@ public class BuildCheckResultTests
     [Fact]
     public void Summary_TestsFailedWithoutResults_GivesTheReason() =>
         new BuildCheckResult { Status = BuildCheckStatus.TestsFailed, Reason = "the tests didn't finish within 600s" }
-            .Summary().Should().EndWith("❌ tests failed: the tests didn't finish within 600s");
+            .Summary().Should().EndWith("❌ tests: the tests didn't finish within 600s");
 
     [Fact]
     public void Summary_TestsFailedWithResultsAndReason_ShowsBoth() =>
         (FailingTests with { Reason = "exited with code 1" }).Summary().Should().Contain("(1 failed) — exited with code 1");
+
+    [Fact]
+    public void Summary_AllSkipped_SaysSo() =>
+        new BuildCheckResult { Status = BuildCheckStatus.Passed, TestsTotal = 3, TestsSkipped = 3 }
+            .Summary().Should().EndWith("no tests ran (all 3 skipped)");
+
+    [Fact]
+    public void Summary_SomeSkipped_ShowsTheCount() =>
+        new BuildCheckResult { Status = BuildCheckStatus.Passed, TestsTotal = 3, TestsPassed = 2, TestsSkipped = 1 }
+            .Summary().Should().Contain("tests 2/3 passed (1 skipped)");
+
+    [Fact]
+    public void Summary_PassedWithANote_ShowsIt() =>
+        new BuildCheckResult { Status = BuildCheckStatus.Passed, TestsTotal = 1, TestsPassed = 1, Reason = "not re-checked" }
+            .Summary().Should().EndWith("tests 1/1 passed — not re-checked");
+
+    [Fact]
+    public void ToMarkdown_ListsOnlyTheFirstFailures_AndSaysSo() =>
+        (FailingTests with { TestsFailed = 30, TestsTotal = 30 }).ToMarkdown().Should().Contain("## Failing tests (30 of 30, first 1 shown)");
 
     [Fact]
     public void Summary_Passed_WithNoTests() =>
@@ -147,6 +166,19 @@ public class BuildCheckResultTests
         applied[1].Status.Should().Be(RequirementStatus.Failed);
         applied[1].Evidence.Should().Be("No tests ran when the project was built and tested.");
     }
+
+    [Fact]
+    public void ApplyBuildCheck_BuildFailed_AlsoFailsManualCodeVerdicts()
+    {
+        List<RequirementResult> manual = [new() { Id = "FR-9", Kind = RequirementKind.Code, Status = RequirementStatus.Manual }];
+
+        RequirementTracking.ApplyBuildCheck(manual, Compile)[0].Status.Should().Be(RequirementStatus.Failed);
+    }
+
+    [Fact]
+    public void ApplyBuildCheck_AllTestsSkipped_FailsTestRequirements() =>
+        RequirementTracking.ApplyBuildCheck(Results, new BuildCheckResult { Status = BuildCheckStatus.Passed, TestsTotal = 4, TestsSkipped = 4 })[1]
+            .Status.Should().Be(RequirementStatus.Failed);
 
     [Fact]
     public void ApplyBuildCheck_FailingTests_AreLeftToTheVerifier() =>

@@ -72,7 +72,8 @@ USER (HTTP POST /api/run)
 │                │                                               │
 │  Phase 4b: Build check (Docker) ─────► build-report.md         │
 │           dotnet build + dotnet test; on failure the real      │
-│           errors go back to Developer (+ QA), max 2 rounds     │
+│           errors go back to Developer (+ QA), max 2 rounds;    │
+│           checked again if DevOps changes build files          │
 │                │                                               │
 │  Phase 5: DevOps Agent ──────────────► Dockerfile + CI/CD      │
 │                │                                               │
@@ -136,7 +137,7 @@ Every run checks that each instruction in the request was actually carried out, 
 2. **Coverage claims.** Developer, QA, DevOps and Docs end their output with a `## Requirement Coverage` section that maps each id to the file or test that satisfies it, or `N/A` with a reason.
 3. **Coverage gate.** If the Developer leaves a `code` requirement unclaimed, the orchestrator sends it straight back with the missing items, before paying for a review. This uses the same retry budget as review rejections.
 4. **Verifier.** The Acceptance Verifier (Sonnet) reads the original request word for word, the checklist, the claims, the artifacts and the [build check](#build--test-check) results. It marks each requirement `passed`, `failed` or `manual`, and adds a `MISSED-n` entry for any instruction the checklist dropped. Real build results outrank its reading of the code: a failing test fails the requirement it checks, and a coverage target is judged by the measured coverage.
-5. **Build results.** The orchestrator applies the build check itself too, whatever the Verifier says: if the project doesn't build, every `code` and `test` requirement is failed, and if no test ran, every `test` requirement is.
+5. **Build results.** The orchestrator applies the build check itself too, whatever the Verifier says (manual verdicts included): if the project doesn't build, every `code` and `test` requirement is failed, and if no test ran (none found, or all skipped), every `test` requirement is.
 6. **Result.** The run log ends with one line per requirement, and the response and saved session carry `requirements` plus `requirementsMet`. Both UIs show the results as a table.
 
 | Status | Meaning |
@@ -154,30 +155,36 @@ A run with failed requirements still returns `success: true`, because the artifa
 
 Reading the code isn't proof that it works, so after QA and Security the orchestrator compiles the generated project and runs its tests for real, in throwaway Docker containers. No agent is involved: it's `dotnet build` and `dotnet test`.
 
-1. **Stage.** Every `### File:` block from the Developer and QA is written to a work folder: `%TEMP%\madt-build\<session>-<attempt>-<id>` when the service runs on the host, `C:\Temp\.madt-build\...` in Docker or Kubernetes. It builds the shallowest `.sln`/`.slnx` the agents wrote, or else a generated `.buildcheck/BuildCheck.slnx` listing every `.csproj`.
-2. **Restore** in a container from `mcr.microsoft.com/dotnet/sdk:10.0`, with network access for NuGet. Packages are cached in the `madt-build-nuget` Docker volume between checks.
-3. **Build and test** in a second container with **no network**: `dotnet build --no-restore`, then `dotnet test --no-build --logger trx --collect:"XPlat Code Coverage"`. Both containers run with `--cap-drop ALL`, `no-new-privileges`, 2 CPUs, 2 GB of memory, a process limit and a 10-minute timeout, so generated code never runs on your machine.
-4. **Read the results** the container leaves in `.buildcheck/`: exit codes, compiler errors (`file(line,col): error CSxxxx`), TRX test results (counts and each failing test with its message) and Cobertura coverage (line coverage when the test project references `coverlet.collector`).
-5. **Fix.** On failure, the Developer gets the real errors and failing tests and rewrites the code; when tests are involved (a failing test or a compile error in a test file), QA then updates the tests. Then the project is checked again, up to `MaxFixAttempts` rounds (default 2). After the last round the pipeline carries on with the last version, and the failures show up in the requirement results.
-6. **Report.** The run log gets one line per check, such as `🔨 Build check (attempt 1): build ✅ · tests 12/12 passed · coverage 84.2%`. The `BuildReport` artifact (`artifacts/build-report.md`) has the full results and history, the response and saved session carry `buildCheck`, and the Verifier gets the report.
+1. **Screen.** Project files with custom MSBuild logic (`<Target>`, `<Exec>`, `<UsingTask>`, `<Import>`, `InitialTargets`, `*.targets`, `*.rsp`) or their own NuGet sources (`NuGet.Config`, `RestoreSources`, ...) aren't built: restore evaluates them while the network is on. The check reports `Skipped` with the file and the reason. Plain SDK-style projects, the kind the agents write, pass.
+2. **Stage.** Every `### File:` block from the Developer and QA goes into a work folder: `%TEMP%\madt-build\<session>-<attempt>-<guid>` when the service runs on the host, `C:\Temp\.madt-build\...` in Docker or Kubernetes. The folder has three parts, each mounted into the containers: `src/` (the project, writable), `check/` (the scripts and a generated `BuildCheck.slnx` listing **every** `.csproj`, read-only) and `out/` (logs and reports). A solution the agents wrote is ignored, so a test project left out of it is still built and run.
+3. **Restore** in a container from `mcr.microsoft.com/dotnet/sdk:10.0`, with network access for NuGet. Packages are cached in the `madt-build-nuget` Docker volume between checks.
+4. **Build and test** in a second container with **no network** and the package cache mounted **read-only**: `dotnet build --no-restore`, then `dotnet test --no-build --logger trx --collect:"XPlat Code Coverage"`. Both containers run with `--cap-drop ALL`, `no-new-privileges`, 2 CPUs, 2 GB of memory, a process limit and a 10-minute timeout, so generated code never runs on your machine. A cancelled run removes its container.
+5. **Read the results.** Pass or fail comes from the container's exit code, set by the read-only script, so generated test code can't fake a pass by rewriting files. The details come from `out/`: compiler errors (`file(line,col): error CSxxxx`), TRX test results (counts, and the failing tests with their messages) and Cobertura coverage, merged line by line across test projects (measured when the test project references `coverlet.collector`). Reports are read within size and count limits.
+6. **Fix.** On failure, the Developer gets the real errors and failing tests and rewrites the code; when tests are involved (a failing test or a compile error in a test file), QA then updates the tests. Then the project is checked again, up to `MaxFixAttempts` rounds (default 2). After the last round the pipeline carries on with the last version. If a revised version can't be checked (for example the Developer dropped the `.csproj`), the earlier failure stands.
+7. **Re-check after DevOps.** DevOps runs after the check. If its files change anything that affects the build (anything but Dockerfiles, YAML, scripts and Markdown), the final file set is checked once more, without a fix round, so the reported result is for the project that's delivered.
+8. **Report.** The run log gets one line per check, such as `🔨 Build check (attempt 1): build ✅ · tests 12/12 passed · coverage 84.2%`. The `BuildReport` artifact (`artifacts/build-report.md`) has the details of the last check (the first 25 errors and failing tests) and one summary line per earlier check. The response and saved session carry `buildCheck`, and the Verifier gets the report.
+
+How it reaches the requirement results: if the project doesn't build, the orchestrator fails every `code` and `test` requirement itself, and if no test ran (none found, or all skipped), every `test` requirement. Which requirement a failing test belongs to is judged by the Verifier.
 
 | Outcome | Meaning |
 |---|---|
-| `Passed` | Builds, and every test that ran passed |
+| `Passed` | Builds, and every test that ran passed. When QA wrote a test project, at least one test must have run |
 | `BuildFailed` | Restore or compile failed (or timed out, or ran out of memory), so no tests ran |
-| `TestsFailed` | Builds, but tests failed, crashed or timed out |
-| `Skipped` | Didn't run: turned off, `skipAgents` has `build`, no `.csproj` in the output, or Docker isn't available. The run carries on, and the Verifier is told the code wasn't compiled |
+| `TestsFailed` | Builds, but tests failed, crashed or timed out, or QA's tests were never run (none found, or all skipped) |
+| `Skipped` | Didn't run: turned off, no `.csproj` in the output, custom MSBuild logic (step 1), or Docker isn't available. The run carries on, and the Verifier is told the code wasn't compiled |
+
+With `skipAgents: ["build"]` there's no check at all: `buildCheck` is `null` and there's no Build Report.
 
 Notes:
 - **Docker is needed:** Docker Desktop running for local runs. Docker Compose and Kubernetes mount the host's Docker socket into the orchestrator, which starts the build containers beside itself (see [Docker](#option-2--docker)). The first check pulls the SDK image (about 1.3 GB on disk), which can take a few minutes.
-- **Cost:** a check takes about 30 s to a few minutes; each fix round is one more Developer call (Opus), plus a QA call when tests are involved. Set `MaxFixAttempts` (or `maxBuildFixAttempts` per request) to `0` to only report.
+- **Cost:** a check takes about 30 s to a few minutes; each fix round is one more Developer call (Opus), plus a QA call when tests are involved. `MaxFixAttempts` is the most a run can use: a request's `maxBuildFixAttempts` can lower it (`0` only reports) but not raise it.
 - **Not re-run after a fix round:** the Reviewer and the Security agent saw the version before the fix.
-- **Restore has network access**, and MSBuild can run code from a project file during restore, so a hostile project file could reach the network in that step. It still runs inside the container with the limits above.
+- **Restore has network access.** With custom MSBuild logic screened out (step 1), restore only evaluates plain project files and downloads packages from nuget.org, but it's the one step with network access; the package cache it fills is shared between checks.
 
 | Setting | Default | Purpose |
 |---|---|---|
 | `BuildCheck:Enabled` | `true` | Turn the check off |
-| `BuildCheck:MaxFixAttempts` | `2` | Fix rounds after a failed check; `0` only reports |
+| `BuildCheck:MaxFixAttempts` | `2` | Fix rounds after a failed check, and the most a request may ask for; `0` only reports |
 | `BuildCheck:Image` | `mcr.microsoft.com/dotnet/sdk:10.0` | SDK image the project is built in |
 | `BuildCheck:TimeoutSeconds` | `600` | Limit for each container (restore; build + test) |
 | `BuildCheck:PullTimeoutSeconds` | `1200` | Limit for pulling the image the first time |
@@ -186,7 +193,7 @@ Notes:
 | `BuildCheck:DockerPath` | `docker` | The docker CLI |
 | `BuildCheck:WorkRoot` | empty | Where checks are staged, as a host path; empty uses the defaults above |
 | `BuildCheck:DaemonDrivesPath` | `/run/desktop/mnt/host` | Where the Docker daemon sees the host's drives (used in containers) |
-| `BuildCheck:KeepWorkFolders` | `false` | Keep each staged copy, with its logs in `.buildcheck/`, for debugging |
+| `BuildCheck:KeepWorkFolders` | `false` | Keep each staged copy, with its logs and reports in `out/`, for debugging |
 
 ---
 
@@ -622,7 +629,7 @@ Request body:
 | `requirement` | string (required) | Plain English description of what to build |
 | `skipAgents` | string[] | Agents to skip: `pm`, `architect`, `developer`, `reviewer`, `qa`, `security`, `devops`, `docs`, `verifier`; `build` skips the [build check](#build--test-check) |
 | `maxReviewLoops` | int | Max Developer→Reviewer retry cycles (default: 3) |
-| `maxBuildFixAttempts` | int | Fix rounds after a failed build check (default: `BuildCheck:MaxFixAttempts`, 2); `0` only reports |
+| `maxBuildFixAttempts` | int | Fix rounds after a failed build check (default and maximum: `BuildCheck:MaxFixAttempts`, 2); `0` only reports |
 
 Response:
 ```json
@@ -663,12 +670,13 @@ Response:
     "status": "Passed",
     "reason": null,
     "attempt": 2,
-    "target": ".buildcheck/BuildCheck.slnx",
+    "target": "BuildCheck.slnx",
     "errors": [],
     "testsTotal": 12,
     "testsPassed": 12,
     "testsFailed": 0,
     "testsSkipped": 0,
+    "testsExecuted": 12,
     "failedTests": [],
     "coveragePercent": 84.2,
     "duration": "00:00:41.2000000"

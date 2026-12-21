@@ -264,8 +264,9 @@ public static class RequirementTracking
 
     /// <summary>
     /// Real build results overrule a reading of the code: when the project doesn't compile, no code or
-    /// test requirement can have been met, and when no test ran, no test requirement can have been.
-    /// Failing tests are left to the Verifier, which can tell which requirement each test belongs to.
+    /// test requirement can have been met (whatever the Verifier said, manual included), and when no test
+    /// ran (none found, or all skipped), no test requirement can have been. Failing tests are left to the
+    /// Verifier, which can tell which requirement each test belongs to.
     /// </summary>
     public static List<RequirementResult> ApplyBuildCheck(IEnumerable<RequirementResult> results, BuildCheckResult? build)
     {
@@ -280,7 +281,7 @@ public static class RequirementTracking
                 : $"The project doesn't build ({build.Reason ?? "see the build report"})";
             affected = r => r.Kind is RequirementKind.Code or RequirementKind.Test;
         }
-        else if (build.TestsTotal == 0)
+        else if (build.TestsExecuted == 0)
         {
             reason = "No tests ran when the project was built and tested";
             affected = r => r.Kind == RequirementKind.Test;
@@ -288,7 +289,7 @@ public static class RequirementTracking
         if (reason is null) return results.ToList();
 
         return results.Select(r =>
-            affected(r) && r.Status is RequirementStatus.Passed or RequirementStatus.Unverified
+            affected(r) && r.Status != RequirementStatus.Failed
                 ? r with
                 {
                     Status = RequirementStatus.Failed,

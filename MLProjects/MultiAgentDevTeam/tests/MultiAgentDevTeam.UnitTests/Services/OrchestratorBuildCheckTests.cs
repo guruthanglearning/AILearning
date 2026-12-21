@@ -51,6 +51,8 @@ public class OrchestratorBuildCheckTests
     private AgentRequest? _verifier;
     private readonly Queue<BuildCheckResult> _checks = new();
     private readonly List<int> _attempts = [];
+    private string _devOps = "config";
+    private bool _fingerprints;
 
     private static Mock<IAgent> Agent(ArtifactType type, string name, string content, Action<AgentRequest>? onRun = null)
     {
@@ -77,7 +79,7 @@ public class OrchestratorBuildCheckTests
             Agent(ArtifactType.ReviewNotes, "Reviewer", "APPROVED").Object,
             Agent(ArtifactType.TestResults, "QA", QaOutput, r => _qa.Add(r)).Object,
             Agent(ArtifactType.SecurityReport, "Security", "ok").Object,
-            Agent(ArtifactType.DeploymentConfig, "DevOps", "config").Object,
+            Agent(ArtifactType.DeploymentConfig, "DevOps", _devOps).Object,
             Agent(ArtifactType.Documentation, "Docs", "readme").Object,
             Agent(ArtifactType.VerificationReport, "Acceptance Verifier", VerifierOutput, r => _verifier = r).Object
         };
@@ -85,12 +87,16 @@ public class OrchestratorBuildCheckTests
         var checker = new Mock<IBuildChecker>();
         checker.Setup(c => c.CheckAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<int>(),
                 It.IsAny<IReadOnlyDictionary<ArtifactType, string>>(), It.IsAny<Func<string, Task>?>(), It.IsAny<CancellationToken>()))
-            .Returns(async (string _, Guid _, int attempt, IReadOnlyDictionary<ArtifactType, string> _, Func<string, Task>? progress, CancellationToken _) =>
+            .Returns(async (string requirement, Guid _, int attempt, IReadOnlyDictionary<ArtifactType, string> artifacts, Func<string, Task>? progress, CancellationToken _) =>
             {
                 _attempts.Add(attempt);
                 if (progress is not null) await progress("⬇️ progress from the checker");
                 var next = _checks.Count > 1 ? _checks.Dequeue() : _checks.Peek();
-                return next with { Attempt = attempt };
+                return next with
+                {
+                    Attempt = attempt,
+                    InputFingerprint = _fingerprints ? BuildChecker.Fingerprint(requirement, artifacts) : null
+                };
             });
 
         var config = new AgentConfiguration { MaxReviewLoops = 3, BuildCheck = new BuildCheckOptions { MaxFixAttempts = maxFixes } };
@@ -191,6 +197,95 @@ public class OrchestratorBuildCheckTests
         _attempts.Should().Equal(1);
         _developer.Should().HaveCount(1);
         response.AgentLog.Should().Contain("⚠️ Build check failed and fixing is turned off — continuing with this version");
+    }
+
+    [Fact]
+    public async Task RequestCantRaiseTheServersBudget()
+    {
+        _checks.Enqueue(CompileError);
+
+        await Build(maxFixes: 1).RunAsync(Request(maxFixes: 50));
+
+        _attempts.Should().Equal(1, 2);
+    }
+
+    [Fact]
+    public async Task RevisionThatCantBeChecked_KeepsTheEarlierFailure()
+    {
+        _checks.Enqueue(CompileError);
+        _checks.Enqueue(BuildCheckResult.Skipped("the generated code has no .csproj project file to build"));
+
+        var response = await Build().RunAsync(Request());
+
+        _attempts.Should().Equal(1, 2);
+        response.BuildCheck!.Status.Should().Be(BuildCheckStatus.BuildFailed);
+        response.BuildCheck.Reason.Should().Contain("The revised code couldn't be checked: the generated code has no .csproj");
+        response.Requirements.Should().OnlyContain(r => r.Status == RequirementStatus.Failed);
+    }
+
+    [Fact]
+    public async Task DevOpsChangingBuildFiles_ChecksTheFinalProjectAgain()
+    {
+        _fingerprints = true;
+        _devOps = "### File: Directory.Build.props\n```xml\n<Project><PropertyGroup><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup></Project>\n```\n";
+        _checks.Enqueue(Passed);
+        _checks.Enqueue(CompileError);
+
+        var response = await Build().RunAsync(Request());
+
+        _attempts.Should().Equal(1, 2);
+        _developer.Should().HaveCount(1, "the re-check only reports; there's no fix round after DevOps");
+        response.AgentLog.Should().Contain("🔨 DevOps changed build files, so the final project is checked again");
+        response.BuildCheck!.Status.Should().Be(BuildCheckStatus.BuildFailed);
+        response.Artifacts["BuildReport"].Should().Contain("## History");
+    }
+
+    [Fact]
+    public async Task DevOpsAddingOnlyDeploymentFiles_NeedsNoRecheck()
+    {
+        _fingerprints = true;
+        _devOps = "### File: Dockerfile\n```\nFROM mcr.microsoft.com/dotnet/aspnet:10.0\n```\n";
+        _checks.Enqueue(Passed);
+
+        var response = await Build().RunAsync(Request());
+
+        _attempts.Should().Equal(1);
+        response.BuildCheck!.Status.Should().Be(BuildCheckStatus.Passed);
+    }
+
+    [Fact]
+    public async Task RecheckThatCantRun_KeepsThePassWithANote()
+    {
+        _fingerprints = true;
+        _devOps = "### File: NuGet.Config\n```xml\n<configuration />\n```\n";
+        _checks.Enqueue(Passed);
+        _checks.Enqueue(BuildCheckResult.Skipped("NuGet.Config sets its own NuGet sources"));
+
+        var response = await Build().RunAsync(Request());
+
+        response.BuildCheck!.Status.Should().Be(BuildCheckStatus.Passed);
+        response.BuildCheck.Reason.Should().Contain("couldn't be checked again: NuGet.Config sets its own NuGet sources");
+    }
+
+    [Fact]
+    public void Settle_KeepsTheNewestResultThatRan()
+    {
+        OrchestratorService.Settle(CompileError, Passed, "n").Should().Be(Passed);
+        OrchestratorService.Settle(BuildCheckResult.Skipped("a"), BuildCheckResult.Skipped("b"), "n").Reason.Should().Be("b");
+    }
+
+    [Theory]
+    [InlineData(@"D:\Temp\App\tests\App.Tests\GreetingTests.cs", "tests/App.Tests/GreetingTests.cs(4,2): error CS0246: x", true)]
+    [InlineData("tests/App.Tests/GreetingTests.cs", "tests/App.Tests/GreetingTests.csx(4,2): error CS0246: x", false)]
+    [InlineData("tests/App.Tests/App.Tests.csproj", "tests/App.Tests/App.Tests.csproj : error NU1101: x", true)]
+    [InlineData("tests/App.Tests/GreetingTests.cs", "src/App/Program.cs(1,1): error CS0103: x", false)]
+    public void InvolvesTests_MatchesQaFilesAsStaged(string qaPath, string error, bool expected)
+    {
+        var store = new ArtifactStore();
+        store.Set(new Artifact { Type = ArtifactType.TestResults, Content = $"### File: {qaPath}\n```csharp\n// t\n```\n" });
+        var result = new BuildCheckResult { Status = BuildCheckStatus.BuildFailed, Errors = [error] };
+
+        OrchestratorService.InvolvesTests(result, store, @"Build it in D:\Temp\App").Should().Be(expected);
     }
 
     [Fact]

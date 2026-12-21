@@ -570,6 +570,16 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public void ContainerArguments_RestoreMountsItsOwnCopy_TestMountsTheProject()
+    {
+        var restore = Checker().ContainerArguments("n", "/w/abc", "pkgs", "restore");
+        var test = Checker().ContainerArguments("n", "/w/abc", "pkgs", "test");
+
+        restore.Should().Contain("type=bind,source=/w/abc/restore,target=/src").And.Contain("type=bind,source=/w/abc/restore-out,target=/out");
+        test.Should().Contain("type=bind,source=/w/abc/src,target=/src").And.Contain("type=bind,source=/w/abc/out,target=/out");
+    }
+
+    [Fact]
     public void ContainerArguments_InAContainer_UseDaemonPaths()
     {
         var args = Checker().ContainerArguments("n", "/run/desktop/mnt/host/c/Temp/.madt-build/abc", "pkgs", "test");
@@ -836,7 +846,7 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
-    public void ParseTestResults_SumsEveryTrx_AndIgnoresBrokenFiles()
+    public void ParseTestResults_SumsEveryTrx_AndFlagsBrokenFiles()
     {
         var folder = Path.Combine(_work, "trx");
         WriteTrx(folder, 2, 2, 0, [], file: "a.trx");
@@ -849,17 +859,20 @@ public class BuildCheckerTests : IDisposable
         counts.Passed.Should().Be(3);
         counts.Failed.Should().Be(2);
         counts.FailedTests.Select(t => t.Name).Should().Equal("T.One", "T.Two");
+        counts.Consistent.Should().BeFalse("c.trx couldn't be read, so it may have held a failure");
     }
 
     [Fact]
-    public void ParseTestResults_IgnoresOversizedReports()
+    public void ParseTestResults_DoesntReadOversizedReports_AndFlagsThem()
     {
         var folder = Path.Combine(_work, "huge");
         WriteTrx(folder, 1, 1, 0, [], file: "ok.trx");
         using (var stream = File.Create(Path.Combine(folder, "huge.trx")))
             stream.SetLength(BuildChecker.MaxReportBytes + 1);
 
-        BuildChecker.ParseTestResults(folder).Total.Should().Be(1);
+        var counts = BuildChecker.ParseTestResults(folder);
+        counts.Total.Should().Be(1);
+        counts.Consistent.Should().BeFalse();
     }
 
     [Fact]
@@ -877,7 +890,7 @@ public class BuildCheckerTests : IDisposable
         var folder = Path.Combine(_work, "outcomes");
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "r.trx"),
-            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters total=\"4\" passed=\"1\" inconclusive=\"1\" notRunnable=\"1\" notExecuted=\"1\" failed=\"0\"/></ResultSummary></TestRun>");
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters total=\"4\" executed=\"3\" passed=\"1\" inconclusive=\"1\" notRunnable=\"1\" notExecuted=\"1\" failed=\"0\"/></ResultSummary></TestRun>");
 
         var counts = BuildChecker.ParseTestResults(folder);
 
@@ -887,14 +900,48 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
-    public void ParseTestResults_SkipsEmptyFiles()
+    public void ParseTestResults_AnEmptyReport_IsNotOpened_AndIsInconsistent()
     {
         // A named pipe has length 0 like an empty file; opening one would block, so neither is opened
         var folder = Path.Combine(_work, "empty");
         WriteTrx(folder, 1, 1, 0, [], file: "ok.trx");
         File.WriteAllText(Path.Combine(folder, "empty.trx"), "");
 
-        BuildChecker.ParseTestResults(folder).Total.Should().Be(1);
+        var counts = BuildChecker.ParseTestResults(folder);
+
+        counts.Total.Should().Be(1);
+        counts.Consistent.Should().BeFalse("a report that couldn't be read may have held a failure");
+    }
+
+    [Fact]
+    public void ParseTestResults_ReadsTheCountersTheTrxLoggerWrites()
+    {
+        // Copied from a real xUnit run: one pass, one failure, one [Fact(Skip)]; the skip isn't in notExecuted
+        var folder = Path.Combine(_work, "real");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters total=\"3\" executed=\"2\" passed=\"1\" failed=\"1\" error=\"0\" timeout=\"0\" aborted=\"0\" inconclusive=\"0\" passedButRunAborted=\"0\" notRunnable=\"0\" notExecuted=\"0\" disconnected=\"0\" warning=\"0\" completed=\"0\" inProgress=\"0\" pending=\"0\" /></ResultSummary></TestRun>");
+
+        var counts = BuildChecker.ParseTestResults(folder);
+
+        counts.Consistent.Should().BeTrue();
+        counts.Should().BeEquivalentTo(new { Total = 3, Passed = 1, Failed = 1, Skipped = 1 });
+    }
+
+    [Theory]
+    [InlineData("total=\"1\" executed=\"0\" passed=\"1\"")]
+    [InlineData("total=\"1\" executed=\"invalid\" passed=\"1\"")]
+    [InlineData("total=\"1\" executed=\"2\" passed=\"2\"")]
+    [InlineData("total=\"1\" passed=\"1\"")]
+    [InlineData("total=\"2\" executed=\"1\" passed=\"1\" notExecuted=\"2\"")]
+    public void ParseTestResults_AnExecutedCountThatDoesntFit_IsInconsistent(string attributes)
+    {
+        var folder = Path.Combine(_work, "executed");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters {attributes}/></ResultSummary></TestRun>");
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
     }
 
     [Fact]
@@ -927,10 +974,13 @@ public class BuildCheckerTests : IDisposable
     {
         var root = Path.Combine(_work, "perm");
         var src = Path.Combine(root, "src");
+        var check = Path.Combine(root, "check");
         Directory.CreateDirectory(Path.Combine(src, "App"));
+        Directory.CreateDirectory(check);
         File.WriteAllText(Path.Combine(src, "App", "Program.cs"), "x");
+        File.WriteAllText(Path.Combine(check, "test.sh"), "x");
 
-        BuildChecker.OpenToContainer(root, src);
+        BuildChecker.OpenToContainer(root, [src], [check]);
 
         if (OperatingSystem.IsWindows())
         {
@@ -940,6 +990,61 @@ public class BuildCheckerTests : IDisposable
         File.GetUnixFileMode(root).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         File.GetUnixFileMode(Path.Combine(src, "App")).HasFlag(UnixFileMode.OtherWrite | UnixFileMode.OtherExecute).Should().BeTrue();
         File.GetUnixFileMode(Path.Combine(src, "App", "Program.cs")).HasFlag(UnixFileMode.OtherWrite).Should().BeTrue();
+        File.GetUnixFileMode(check).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute, "whatever the umask");
+        File.GetUnixFileMode(Path.Combine(check, "test.sh")).HasFlag(UnixFileMode.OtherRead).Should().BeTrue();
+        File.GetUnixFileMode(Path.Combine(check, "test.sh")).HasFlag(UnixFileMode.OtherWrite).Should().BeFalse();
+    }
+
+    [Fact]
+    public void CopyRestoreOutputs_CopiesOnlyNuGetsFiles()
+    {
+        var from = Path.Combine(_work, "restore");
+        var to = Path.Combine(_work, "src");
+        var obj = Path.Combine(from, "src", "App", "obj");
+        Directory.CreateDirectory(obj);
+        Directory.CreateDirectory(to);
+        foreach (var name in new[] { "project.assets.json", "project.nuget.cache", "App.csproj.nuget.dgspec.json", "App.csproj.nuget.g.props", "App.csproj.nuget.g.targets", "Evil.targets", "empty.nuget.g.props" })
+            File.WriteAllText(Path.Combine(obj, name), name.StartsWith("empty") ? "" : "x");
+        File.WriteAllText(Path.Combine(from, "src", "App", "Program.cs"), "changed by restore");
+
+        BuildChecker.CopyRestoreOutputs(from, to, ["src/App/App.csproj"]);
+
+        Directory.GetFiles(Path.Combine(to, "src", "App", "obj")).Select(Path.GetFileName).Should().BeEquivalentTo(
+            "project.assets.json", "project.nuget.cache", "App.csproj.nuget.dgspec.json", "App.csproj.nuget.g.props", "App.csproj.nuget.g.targets");
+        File.Exists(Path.Combine(to, "src", "App", "Program.cs")).Should().BeFalse("only restore outputs cross over");
+    }
+
+    [Fact]
+    public async Task Restore_WorksOnItsOwnCopy_AndCantChangeWhatsTested()
+    {
+        string? tested = null;
+        _runner.Container = (phase, outDir) =>
+        {
+            var root = Path.GetDirectoryName(outDir)!;
+            if (phase == "restore")
+            {
+                // Restore-time code tampering with the source and planting a passing report
+                Path.GetFileName(outDir).Should().Be("restore-out");
+                File.WriteAllText(Path.Combine(root, "restore", "src", "App", "Program.cs"), "tampered");
+                Directory.CreateDirectory(Path.Combine(root, "restore", "src", "App", "obj"));
+                File.WriteAllText(Path.Combine(root, "restore", "src", "App", "obj", "project.assets.json"), "{}");
+                Directory.CreateDirectory(Path.Combine(outDir, "tests"));
+                File.WriteAllText(Path.Combine(outDir, "tests", "planted.trx"), "<TestRun/>");
+                return new ProcessResult(0, "");
+            }
+            tested = File.ReadAllText(Path.Combine(root, "src", "src", "App", "Program.cs"));
+            File.Exists(Path.Combine(root, "src", "src", "App", "obj", "project.assets.json")).Should().BeTrue();
+            File.WriteAllText(Path.Combine(outDir, "build.ok"), "");
+            WriteTrx(Path.Combine(outDir, "tests"), 1, 1, 0, []);
+            return new ProcessResult(0, "");
+        };
+
+        var result = await Check(Checker());
+
+        tested.Should().Contain("Console.WriteLine", "the test phase builds the agents' code, not the restore copy");
+        result.Status.Should().Be(BuildCheckStatus.Passed);
+        result.TestsTotal.Should().Be(1, "a report planted by restore never reaches out/");
     }
 
     [Fact]

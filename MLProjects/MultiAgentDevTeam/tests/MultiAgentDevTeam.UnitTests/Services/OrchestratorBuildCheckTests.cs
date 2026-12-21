@@ -53,8 +53,14 @@ public class OrchestratorBuildCheckTests
     private readonly List<int> _attempts = [];
     private string _devOps = "config";
     private bool _fingerprints;
+    // Each Developer run outputs different code, as a real revision would
+    private bool _reviseCode;
+    private int _developerRuns;
 
-    private static Mock<IAgent> Agent(ArtifactType type, string name, string content, Action<AgentRequest>? onRun = null)
+    private static Mock<IAgent> Agent(ArtifactType type, string name, string content, Action<AgentRequest>? onRun = null) =>
+        Agent(type, name, () => content, onRun);
+
+    private static Mock<IAgent> Agent(ArtifactType type, string name, Func<string> content, Action<AgentRequest>? onRun = null)
     {
         var mock = new Mock<IAgent>();
         mock.Setup(a => a.Name).Returns(name);
@@ -63,7 +69,7 @@ public class OrchestratorBuildCheckTests
             .ReturnsAsync((AgentRequest r, CancellationToken _) =>
             {
                 onRun?.Invoke(r);
-                return AgentResponse.Ok(content, name, TimeSpan.Zero);
+                return AgentResponse.Ok(content(), name, TimeSpan.Zero);
             });
         return mock;
     }
@@ -74,7 +80,8 @@ public class OrchestratorBuildCheckTests
         {
             Agent(ArtifactType.Requirements, "Product Manager", PmOutput).Object,
             Agent(ArtifactType.Architecture, "Architect", "arch").Object,
-            Agent(ArtifactType.SourceCode, "Developer", "### File: src/App/Program.cs\n```csharp\n```\n## Requirement Coverage\n- FR-1: Program.cs",
+            Agent(ArtifactType.SourceCode, "Developer",
+                () => $"### File: src/App/Program.cs\n```csharp\n{(_reviseCode ? $"// revision {++_developerRuns}" : "")}\n```\n## Requirement Coverage\n- FR-1: Program.cs",
                 r => _developer.Add(r)).Object,
             Agent(ArtifactType.ReviewNotes, "Reviewer", "APPROVED").Object,
             Agent(ArtifactType.TestResults, "QA", QaOutput, r => _qa.Add(r)).Object,
@@ -268,6 +275,38 @@ public class OrchestratorBuildCheckTests
             .And.Contain("An earlier version passed (attempt 1), but the current files weren't checked");
         response.Artifacts["BuildReport"].Should().Contain("**not** compiled or tested");
         _verifier!.Context["BuildCheck"].Should().Contain("**not** compiled or tested");
+    }
+
+    [Fact]
+    public async Task RevisionThatCantBeChecked_NeedsNoRecheckWhenDevOpsChangesNothingBuilt()
+    {
+        _fingerprints = true;
+        _reviseCode = true;
+        _devOps = "### File: Dockerfile\n```\nFROM mcr.microsoft.com/dotnet/aspnet:10.0\n```\n";
+        _checks.Enqueue(CompileError);
+        _checks.Enqueue(BuildCheckResult.Skipped("Docker went away"));
+
+        var response = await Build().RunAsync(Request());
+
+        _attempts.Should().Equal([1, 2], "the revised code was the last thing checked, and DevOps didn't change it");
+        response.AgentLog.Should().NotContain("🔨 DevOps changed build files, so the final project is checked again");
+        response.BuildCheck!.Status.Should().Be(BuildCheckStatus.BuildFailed, "an earlier failure outlives an unchecked revision");
+    }
+
+    [Fact]
+    public async Task RecheckAfterAnUncheckedRevision_TakesTheNextAttemptNumber()
+    {
+        _fingerprints = true;
+        _reviseCode = true;
+        _devOps = "### File: Directory.Build.props\n```xml\n<Project />\n```\n";
+        _checks.Enqueue(CompileError);
+        _checks.Enqueue(BuildCheckResult.Skipped("Docker went away"));
+        _checks.Enqueue(Passed);
+
+        var response = await Build().RunAsync(Request());
+
+        _attempts.Should().Equal(1, 2, 3);
+        response.BuildCheck!.Status.Should().Be(BuildCheckStatus.Passed);
     }
 
     [Fact]

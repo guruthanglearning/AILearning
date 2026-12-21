@@ -243,9 +243,12 @@ public class OrchestratorService : IOrchestratorService
             // ── Phase 4b: Build & test in a container ─────────────────────────
             // Real compiler and test output, fed back for fixing before DevOps and Docs describe the code
             BuildCheckResult? build = null;
+            // The newest check attempted, which may differ from the result that stands (an earlier failure
+            // outlives a revision that couldn't be checked): its inputs and attempt number are the current ones
+            BuildCheckResult? latestCheck = null;
             var buildHistory = new List<string>();
             if (_buildChecker is not null && !ShouldSkip(request, "build") && store.Has(ArtifactType.SourceCode))
-                build = await RunBuildCheckAsync(request, store, usage, buildHistory, log, progress, ct);
+                (build, latestCheck) = await RunBuildCheckAsync(request, store, usage, buildHistory, log, progress, ct);
 
             // ── Phase 5: DevOps ────────────────────────────────────────────────
             if (!ShouldSkip(request, "devops"))
@@ -261,11 +264,11 @@ public class OrchestratorService : IOrchestratorService
             }
 
             // DevOps files are delivered with the project; if they change what was built, the check is out of date
-            if (build is { Ran: true, InputFingerprint: { } checkedInputs }
+            if (build is { Ran: true } && latestCheck is { InputFingerprint: { } checkedInputs }
                 && BuildChecker.Fingerprint(request.Requirement, Contents(store)) != checkedInputs)
             {
                 await Report(log, progress, "🔨 DevOps changed build files, so the final project is checked again", ct);
-                var recheck = await CheckAsync(request, store, build.Attempt + 1, log, progress, ct);
+                var recheck = await CheckAsync(request, store, latestCheck.Attempt + 1, log, progress, ct);
                 buildHistory.Add(recheck.Summary());
                 build = Settle(build, recheck, "The final project, with DevOps's files, couldn't be checked again");
                 SaveBuildReport(store, build, buildHistory);
@@ -466,7 +469,8 @@ public class OrchestratorService : IOrchestratorService
     /// Builds and tests the project; on failure sends the real errors to the Developer (and to QA when
     /// tests are involved) and checks again, up to the fix budget. Saves the outcome as the Build Report.
     /// </summary>
-    private async Task<BuildCheckResult> RunBuildCheckAsync(
+    /// <summary>The build check with its fix rounds: the result that stands, and the newest check attempted.</summary>
+    private async Task<(BuildCheckResult Result, BuildCheckResult Latest)> RunBuildCheckAsync(
         OrchestratorRequest request, ArtifactStore store, List<TokenUsage> usage, List<string> history,
         List<string> log, ChannelWriter<string> progress, CancellationToken ct)
     {
@@ -474,10 +478,11 @@ public class OrchestratorService : IOrchestratorService
         var budget = Math.Max(0, _config.BuildCheck.MaxFixAttempts);
         var maxFixes = Math.Clamp(request.MaxBuildFixAttempts ?? budget, 0, budget);
         BuildCheckResult? result = null;
+        BuildCheckResult check;
 
         for (var attempt = 1; ; attempt++)
         {
-            var check = await CheckAsync(request, store, attempt, log, progress, ct);
+            check = await CheckAsync(request, store, attempt, log, progress, ct);
             history.Add(check.Summary());
             // A revision that couldn't be checked doesn't wipe out the failure before it
             result = result is null ? check : Settle(result, check, "The revised code couldn't be checked");
@@ -519,7 +524,7 @@ public class OrchestratorService : IOrchestratorService
         }
 
         SaveBuildReport(store, result, history);
-        return result;
+        return (result, check);
     }
 
     private async Task<BuildCheckResult> CheckAsync(

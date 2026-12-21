@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -142,19 +143,24 @@ public partial class BuildChecker : IBuildChecker
             var src = Path.Combine(root, "src");
             var check = Path.Combine(root, "check");
             var outDir = Path.Combine(root, "out");
-            Directory.CreateDirectory(src);
-            Directory.CreateDirectory(check);
-            Directory.CreateDirectory(outDir);
+            // Restore gets its own copy of the project and its own log folder: it never sees src/ or out/, so
+            // it can't change the code that's built and tested or leave reports for the test phase
+            var restoreSrc = Path.Combine(root, "restore");
+            var restoreOut = Path.Combine(root, "restore-out");
+            foreach (var dir in new[] { src, check, outDir, restoreSrc, restoreOut }) Directory.CreateDirectory(dir);
             await ProjectWriter.WriteFilesAsync(src, files, ct);
+            await ProjectWriter.WriteFilesAsync(restoreSrc, files, ct);
             await WriteLfAsync(Path.Combine(check, SolutionName), GeneratedSolution(projects), ct);
             await WriteLfAsync(Path.Combine(check, "restore.sh"), RestoreScript.Replace("{source}", _options.PackageSource), ct);
             await WriteLfAsync(Path.Combine(check, "test.sh"), TestScript, ct);
-            OpenToContainer(root, src, outDir);
+            OpenToContainer(root, [restoreSrc, restoreOut, src, outDir], [check]);
 
             var restore = await RunContainerAsync(daemon, packages, sessionId, attempt, "restore", ct);
-            var result = ReadRestore(outDir, restore);
+            var result = ReadRestore(restoreOut, restore);
             if (result is null)
             {
+                CopyRestoreOutputs(restoreSrc, src, projects);
+                OpenToContainer(root, [src], []);
                 var test = await RunContainerAsync(daemon, packages, sessionId, attempt, "test", ct);
                 result = ReadBuildAndTests(outDir, test, expectTests);
             }
@@ -176,32 +182,74 @@ public partial class BuildChecker : IBuildChecker
     /// <summary>
     /// On a Linux or macOS host the folders are owned by this service's user, and the container's root has
     /// every capability dropped, so it can't write to them as they are (no <c>obj/</c>, no <c>restore.log</c>).
-    /// <paramref name="writable"/> folders are opened to everyone (0777 folders, 0666 files) before the first
-    /// container starts; <paramref name="root"/> above them is made owner-only (0700), so no other host user can
-    /// reach them. The container doesn't need the parent: Docker attaches the bind mounts itself. Windows paths,
-    /// and drives that don't keep Unix modes, are left as they are.
+    /// <paramref name="writable"/> folders are opened to everyone (0777 folders, 0666 files) and
+    /// <paramref name="readable"/> ones made readable by everyone (0755, 0644), whatever this service's umask,
+    /// before a container starts; <paramref name="root"/> above them is made owner-only (0700), so no other host
+    /// user can reach them. The container doesn't need the parent: Docker attaches the bind mounts itself.
+    /// Windows paths, and drives that don't keep Unix modes, are left as they are.
     /// </summary>
-    public static void OpenToContainer(string root, params string[] writable)
+    public static void OpenToContainer(string root, string[] writable, string[] readable)
     {
         if (OperatingSystem.IsWindows()) return;
-        const UnixFileMode all = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead
-                                 | UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite;
+        const UnixFileMode read = UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+        const UnixFileMode write = UnixFileMode.UserWrite | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
         const UnixFileMode traverse = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
         try
         {
             File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            foreach (var folder in writable)
-            {
-                File.SetUnixFileMode(folder, all | traverse);
-                var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
-                foreach (var dir in Directory.EnumerateDirectories(folder, "*", options)) File.SetUnixFileMode(dir, all | traverse);
-                foreach (var file in Directory.EnumerateFiles(folder, "*", options)) File.SetUnixFileMode(file, all);
-            }
+            foreach (var folder in writable) SetTree(folder, read | write | traverse, read | write);
+            foreach (var folder in readable) SetTree(folder, read | traverse | UnixFileMode.UserWrite, read | UnixFileMode.UserWrite);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
             // A drive without Unix modes (a Windows drive seen from a container) needs none of this
         }
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    private static void SetTree(string folder, UnixFileMode folders, UnixFileMode files)
+    {
+        File.SetUnixFileMode(folder, folders);
+        var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+        foreach (var dir in Directory.EnumerateDirectories(folder, "*", options)) File.SetUnixFileMode(dir, folders);
+        foreach (var file in Directory.EnumerateFiles(folder, "*", options)) File.SetUnixFileMode(file, files);
+    }
+
+    /// <summary>
+    /// Copies what NuGet restore writes into each project's <c>obj/</c> (<c>project.assets.json</c>, the
+    /// <c>.nuget.g.props/.targets</c> imports, the cache and dgspec) from the restore copy into the project that's
+    /// built. Nothing else crosses over: only those names, only plain files within the report size limit, and
+    /// nothing reached through a link the restore container could have made.
+    /// </summary>
+    public static void CopyRestoreOutputs(string from, string to, IEnumerable<string> projects)
+    {
+        var fromRoot = Path.GetFullPath(from);
+        foreach (var dir in projects.Select(p => Path.GetDirectoryName(p.Replace('\\', '/')) ?? string.Empty).Distinct())
+        {
+            var obj = Path.GetFullPath(Path.Combine(fromRoot, dir, "obj"));
+            if (!Directory.Exists(obj) || LinkOnTheWay(fromRoot, obj)) continue;
+            foreach (var file in new DirectoryInfo(obj).EnumerateFiles())
+            {
+                if (!IsRestoreOutput(file.Name) || !IsPlainFile(file) || file.Length > MaxReportBytes) continue;
+                var target = Path.Combine(to, dir, "obj");
+                Directory.CreateDirectory(target);
+                file.CopyTo(Path.Combine(target, file.Name), overwrite: true);
+            }
+        }
+    }
+
+    private static bool IsRestoreOutput(string name) =>
+        name is "project.assets.json" or "project.nuget.cache"
+        || name.EndsWith(".nuget.dgspec.json", StringComparison.Ordinal)
+        || name.EndsWith(".nuget.g.props", StringComparison.Ordinal)
+        || name.EndsWith(".nuget.g.targets", StringComparison.Ordinal);
+
+    /// <summary>Whether any folder from just below <paramref name="root"/> down to <paramref name="path"/> is a link.</summary>
+    private static bool LinkOnTheWay(string root, string path)
+    {
+        for (var current = path; current.Length > root.Length; current = Path.GetDirectoryName(current)!)
+            if (IsLink(current)) return true;
+        return false;
     }
 
     // ── What gets checked ──────────────────────────────────────────────────────
@@ -348,7 +396,8 @@ public partial class BuildChecker : IBuildChecker
 
     /// <summary>
     /// The <c>docker run</c> arguments for one phase. <c>--mount</c> rather than <c>-v</c>: a missing source
-    /// folder is an error instead of a new empty folder. Only restore has network or writable packages.
+    /// folder is an error instead of a new empty folder. Only restore has network or writable packages, and it
+    /// works on its own copy of the project (restore/, restore-out/), never on what's built and tested.
     /// </summary>
     public List<string> ContainerArguments(string name, string daemonFolder, string packagesVolume, string phase)
     {
@@ -358,9 +407,9 @@ public partial class BuildChecker : IBuildChecker
             "run", "--rm", "--name", name,
             "--cpus", _options.Cpus, "--memory", _options.Memory, "--pids-limit", "1024",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--mount", $"type=bind,source={JoinDaemon(daemonFolder, "src")},target=/src",
+            "--mount", $"type=bind,source={JoinDaemon(daemonFolder, restore ? "restore" : "src")},target=/src",
             "--mount", $"type=bind,source={JoinDaemon(daemonFolder, "check")},target=/check,readonly",
-            "--mount", $"type=bind,source={JoinDaemon(daemonFolder, "out")},target=/out",
+            "--mount", $"type=bind,source={JoinDaemon(daemonFolder, restore ? "restore-out" : "out")},target=/out",
             "--mount", $"type=volume,source={packagesVolume},target=/root/.nuget/packages{(restore ? "" : ",readonly")}",
             "-e", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "-e", "DOTNET_NOLOGO=1", "-e", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1"
         };
@@ -569,19 +618,27 @@ public partial class BuildChecker : IBuildChecker
 
         foreach (var doc in LoadReports(folder, "*.trx"))
         {
+            // A TRX file that couldn't be read (broken, oversized, empty, past the limits) may hide a failure
+            if (doc is null)
+            {
+                consistent = false;
+                continue;
+            }
             var counters = doc.Descendants(Trx + "Counters").FirstOrDefault();
-            // A report without counters, or with a total or outcome that isn't a number, can't say what ran
-            if (counters is null || counters.Attribute("total") is null || !CountersValid(counters)) consistent = false;
+            // A report without counters, or with a total, executed or outcome that isn't a number, can't say what ran
+            if (counters is null || !CountersValid(counters)) consistent = false;
             if (counters is not null)
             {
-                // long: each counter is at most int.MaxValue, so these sums can't overflow
-                long t = Count(counters, "total"), s = Count(counters, "notExecuted");
+                // As the TRX logger writes them: a skipped test is in total but not in executed (notExecuted
+                // stays 0 for xUnit skips), and every executed test has one outcome. long: each counter is at
+                // most int.MaxValue, so these sums can't overflow
+                long t = Count(counters, "total"), e = Count(counters, "executed");
                 var p = PassedOutcomes.Sum(o => Count(counters, o));
                 var f = FailedOutcomes.Sum(o => Count(counters, o));
-                // Every test has exactly one outcome: a total the outcomes don't account for (or exceed) is a
-                // report that can't vouch for anything, e.g. total=10 with nothing passed, failed or skipped
-                if (p + f + s != t) consistent = false;
-                total += t; passed += p; failed += f; skipped += s;
+                // Outcomes that don't account for every executed test (or exceed them), or more executed or
+                // not-executed tests than the total, are a report that can't vouch for anything
+                if (e > t || p + f != e || Count(counters, "notExecuted") > t - e) consistent = false;
+                total += t; passed += p; failed += f; skipped += Math.Max(t - e, 0);
             }
 
             foreach (var result in doc.Descendants(Trx + "UnitTestResult")
@@ -599,15 +656,19 @@ public partial class BuildChecker : IBuildChecker
         return new TestCounts(Clamp(total), Clamp(passed), Clamp(failed), Clamp(skipped), failures, consistent);
     }
 
-    /// <summary>TRX outcome counters that count as a pass; with notExecuted (skipped), every other outcome is a failure.</summary>
+    /// <summary>TRX outcome counters of executed tests that count as a pass; every other outcome is a failure.</summary>
     private static readonly string[] PassedOutcomes = ["passed", "warning", "completed"];
 
     private static readonly string[] FailedOutcomes =
         ["failed", "error", "timeout", "aborted", "inconclusive", "passedButRunAborted", "notRunnable", "disconnected", "inProgress", "pending"];
 
-    /// <summary>Every counter that's present is a non-negative int; a missing outcome counter means 0.</summary>
+    /// <summary>
+    /// total and executed are present (the TRX logger always writes both) and every counter that's present is a
+    /// non-negative int; a missing outcome counter means 0.
+    /// </summary>
     private static bool CountersValid(XElement counters) =>
-        PassedOutcomes.Concat(FailedOutcomes).Append("notExecuted").Append("total")
+        counters.Attribute("total") is not null && counters.Attribute("executed") is not null
+        && PassedOutcomes.Concat(FailedOutcomes).Concat(["notExecuted", "total", "executed"])
             .Select(name => (string?)counters.Attribute(name))
             .All(value => value is null
                           || (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= 0));
@@ -629,7 +690,8 @@ public partial class BuildChecker : IBuildChecker
         var roots = new Dictionary<string, int>(StringComparer.Ordinal);
         var files = new Dictionary<(int Root, string File), Dictionary<int, bool>>();
         var tracked = 0;
-        foreach (var doc in LoadReports(folder, "coverage.cobertura.xml"))
+        // Coverage only adds detail, so a report that couldn't be read is left out rather than failing the run
+        foreach (var doc in LoadReports(folder, "coverage.cobertura.xml").OfType<XDocument>())
         {
             var source = (doc.Descendants("source").FirstOrDefault()?.Value.Trim() ?? string.Empty).TrimEnd('/', '\\');
             if (!roots.TryGetValue(source, out var root)) roots[source] = root = roots.Count;
@@ -680,9 +742,11 @@ public partial class BuildChecker : IBuildChecker
     /// <summary>
     /// The reports the container wrote, within limits: no links followed, no deeper than a few folders, at
     /// most <see cref="MaxReports"/> files of up to <see cref="MaxReportBytes"/>, no DTDs. Copies coverlet
-    /// leaves under an "In" folder duplicate the real reports, so they're skipped.
+    /// leaves under an "In" folder duplicate the real reports, so they're skipped. A file that's there but
+    /// can't be read (broken, oversized, empty, not a plain file, past the count or byte limits) is yielded as
+    /// null, so the caller can tell a report it lost from one that was never written.
     /// </summary>
-    private static IEnumerable<XDocument> LoadReports(string folder, string pattern)
+    private static IEnumerable<XDocument?> LoadReports(string folder, string pattern)
     {
         // The container creates out/tests, so it could make it a link: only a real folder inside a real out/ is read
         if (!Directory.Exists(folder) || IsLink(folder) || IsLink(Path.GetDirectoryName(Path.GetFullPath(folder))!)) yield break;
@@ -697,12 +761,26 @@ public partial class BuildChecker : IBuildChecker
         };
         var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxReportBytes };
 
-        foreach (var file in Directory.EnumerateFiles(folder, pattern, options).Take(MaxReports))
+        var count = 0;
+        foreach (var file in Directory.EnumerateFiles(folder, pattern, options))
         {
             if (Path.GetRelativePath(folder, file).Replace('\\', '/').Split('/').Contains("In")) continue;
+            if (++count > MaxReports)
+            {
+                yield return null;
+                yield break;
+            }
             var info = new FileInfo(file);
-            if (!IsPlainFile(info) || info.Length > MaxReportBytes) continue;
-            if ((totalBytes += info.Length) > MaxTotalReportBytes) yield break;
+            if (!IsPlainFile(info) || info.Length > MaxReportBytes)
+            {
+                yield return null;
+                continue;
+            }
+            if ((totalBytes += info.Length) > MaxTotalReportBytes)
+            {
+                yield return null;
+                yield break;
+            }
 
             XDocument? doc;
             try
@@ -714,7 +792,7 @@ public partial class BuildChecker : IBuildChecker
             {
                 doc = null;
             }
-            if (doc is not null) yield return doc;
+            yield return doc;
         }
     }
 

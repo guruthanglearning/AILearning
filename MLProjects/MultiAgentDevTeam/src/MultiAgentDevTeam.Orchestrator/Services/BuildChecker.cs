@@ -583,9 +583,7 @@ public partial class BuildChecker : IBuildChecker
             if (!roots.TryGetValue(source, out var root)) roots[source] = root = roots.Count;
             foreach (var cls in doc.Descendants("class"))
             {
-                var file = (string?)cls.Attribute("filename") ?? string.Empty;
-                // An absolute filename doesn't depend on the source root
-                var key = (Path.IsPathRooted(file) ? -1 : root, file);
+                var key = CoverageKey(source, root, (string?)cls.Attribute("filename") ?? string.Empty);
                 files.TryGetValue(key, out var lines);
                 foreach (var line in cls.Elements("lines").Elements("line"))
                 {
@@ -609,6 +607,21 @@ public partial class BuildChecker : IBuildChecker
             }
         }
         return tracked == 0 ? null : Math.Round(100.0 * files.Values.Sum(l => l.Values.Count(v => v)) / tracked, 1);
+    }
+
+    /// <summary>
+    /// Which file a class's lines belong to. A relative filename is relative to its report's source root; an
+    /// absolute one under that root is made relative, so <c>/src/App.cs</c> and <c>App.cs</c> under
+    /// <c>/src</c> are one file. Any other absolute filename stands on its own (root -1).
+    /// </summary>
+    private static (int Root, string File) CoverageKey(string source, int root, string file)
+    {
+        if (!Path.IsPathRooted(file)) return (root, file.Replace('\\', '/'));
+        var normalized = file.Replace('\\', '/');
+        var prefix = source.Replace('\\', '/') + "/";
+        return source.Length > 0 && normalized.StartsWith(prefix, StringComparison.Ordinal)
+            ? (root, normalized[prefix.Length..])
+            : (-1, normalized);
     }
 
     /// <summary>

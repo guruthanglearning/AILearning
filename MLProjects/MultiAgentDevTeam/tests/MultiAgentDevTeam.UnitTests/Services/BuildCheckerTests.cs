@@ -757,6 +757,22 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public void ParseCoverage_AnAbsoluteFilenameUnderTheRoot_IsTheSameFileAsARelativeOne()
+    {
+        var folder = Path.Combine(_work, "mixed");
+        for (var i = 0; i < 2; i++)
+        {
+            var dir = Path.Combine(folder, $"p{i}");
+            Directory.CreateDirectory(dir);
+            var file = i == 0 ? "App.cs" : "/src/App.cs";
+            File.WriteAllText(Path.Combine(dir, "coverage.cobertura.xml"),
+                $"<coverage><sources><source>/src/</source></sources><packages><package><classes><class filename=\"{file}\"><lines><line number=\"1\" hits=\"{1 - i}\"/></lines></class></classes></package></packages></coverage>");
+        }
+
+        BuildChecker.ParseCoverage(folder).Should().Be(100.0, "both reports describe line 1 of /src/App.cs");
+    }
+
+    [Fact]
     public void ParseCoverage_StopsAtTheFileLimit_AndSkipsFilesWithoutLines()
     {
         // A long shared source root and many classes: only classes with lines count as files

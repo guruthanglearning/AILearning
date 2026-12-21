@@ -149,6 +149,7 @@ public partial class BuildChecker : IBuildChecker
             await WriteLfAsync(Path.Combine(check, SolutionName), GeneratedSolution(projects), ct);
             await WriteLfAsync(Path.Combine(check, "restore.sh"), RestoreScript.Replace("{source}", _options.PackageSource), ct);
             await WriteLfAsync(Path.Combine(check, "test.sh"), TestScript, ct);
+            OpenToContainer(root, src, outDir);
 
             var restore = await RunContainerAsync(daemon, packages, sessionId, attempt, "restore", ct);
             var result = ReadRestore(outDir, restore);
@@ -172,6 +173,37 @@ public partial class BuildChecker : IBuildChecker
         }
     }
 
+    /// <summary>
+    /// On a Linux or macOS host the folders are owned by this service's user, and the container's root has
+    /// every capability dropped, so it can't write to them as they are (no <c>obj/</c>, no <c>restore.log</c>).
+    /// <paramref name="writable"/> folders are opened to everyone (0777 folders, 0666 files) before the first
+    /// container starts; <paramref name="root"/> above them is made owner-only (0700), so no other host user can
+    /// reach them. The container doesn't need the parent: Docker attaches the bind mounts itself. Windows paths,
+    /// and drives that don't keep Unix modes, are left as they are.
+    /// </summary>
+    public static void OpenToContainer(string root, params string[] writable)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        const UnixFileMode all = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead
+                                 | UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite;
+        const UnixFileMode traverse = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+        try
+        {
+            File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            foreach (var folder in writable)
+            {
+                File.SetUnixFileMode(folder, all | traverse);
+                var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                foreach (var dir in Directory.EnumerateDirectories(folder, "*", options)) File.SetUnixFileMode(dir, all | traverse);
+                foreach (var file in Directory.EnumerateFiles(folder, "*", options)) File.SetUnixFileMode(file, all);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            // A drive without Unix modes (a Windows drive seen from a container) needs none of this
+        }
+    }
+
     // ── What gets checked ──────────────────────────────────────────────────────
 
     /// <summary>The Developer's and QA's files (and DevOps's, once it has run), as the project writer would write them.</summary>
@@ -181,7 +213,9 @@ public partial class BuildChecker : IBuildChecker
     /// <summary>
     /// A hash of the files that can change the build's outcome, so the orchestrator can tell whether DevOps
     /// changed them after the check. That's every file except the few that can't be compiled or read by a
-    /// test: files named exactly Dockerfile or .dockerignore, and anything under the top-level .github/.
+    /// test: files named exactly Dockerfile or .dockerignore, and workflow and docs files (.yml, .yaml, .md)
+    /// under the top-level .github/. Anything else there counts: a .csproj under .github/ is built, and a
+    /// .cs file there is compiled by a project at the root.
     /// </summary>
     public static string Fingerprint(IEnumerable<ProjectFile> files)
     {
@@ -203,7 +237,8 @@ public partial class BuildChecker : IBuildChecker
         var name = Path.GetFileName(path);
         return !name.Equals("Dockerfile", StringComparison.OrdinalIgnoreCase)
                && !name.Equals(".dockerignore", StringComparison.OrdinalIgnoreCase)
-               && !path.StartsWith(".github/", StringComparison.OrdinalIgnoreCase);
+               && !(path.StartsWith(".github/", StringComparison.OrdinalIgnoreCase)
+                    && Path.GetExtension(path).ToLowerInvariant() is ".yml" or ".yaml" or ".md");
     }
 
     private static bool IsProject(string path) => path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase);
@@ -535,6 +570,8 @@ public partial class BuildChecker : IBuildChecker
         foreach (var doc in LoadReports(folder, "*.trx"))
         {
             var counters = doc.Descendants(Trx + "Counters").FirstOrDefault();
+            // A report without counters, or with a total or outcome that isn't a number, can't say what ran
+            if (counters is null || counters.Attribute("total") is null || !CountersValid(counters)) consistent = false;
             if (counters is not null)
             {
                 // long: each counter is at most int.MaxValue, so these sums can't overflow
@@ -567,6 +604,13 @@ public partial class BuildChecker : IBuildChecker
 
     private static readonly string[] FailedOutcomes =
         ["failed", "error", "timeout", "aborted", "inconclusive", "passedButRunAborted", "notRunnable", "disconnected", "inProgress", "pending"];
+
+    /// <summary>Every counter that's present is a non-negative int; a missing outcome counter means 0.</summary>
+    private static bool CountersValid(XElement counters) =>
+        PassedOutcomes.Concat(FailedOutcomes).Append("notExecuted").Append("total")
+            .Select(name => (string?)counters.Attribute(name))
+            .All(value => value is null
+                          || (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= 0));
 
     private static int Clamp(long value) => (int)Math.Min(value, int.MaxValue);
 

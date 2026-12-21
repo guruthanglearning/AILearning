@@ -642,6 +642,10 @@ public class BuildCheckerTests : IDisposable
     [InlineData("src/App/Dockerfile", false)]
     [InlineData(".dockerignore", false)]
     [InlineData(".github/workflows/ci.yml", false)]
+    [InlineData(".github/workflows/release.yaml", false)]
+    [InlineData(".github/CONTRIBUTING.md", false)]
+    [InlineData(".github/tools/Tool.csproj", true)]
+    [InlineData(".github/tools/Helper.cs", true)]
     [InlineData("DockerfileHelper.cs", true)]
     [InlineData("Dockerfile.cs", true)]
     [InlineData("k8s/deployment.yaml", true)]
@@ -891,6 +895,51 @@ public class BuildCheckerTests : IDisposable
         File.WriteAllText(Path.Combine(folder, "empty.trx"), "");
 
         BuildChecker.ParseTestResults(folder).Total.Should().Be(1);
+    }
+
+    [Fact]
+    public void ParseTestResults_AReportWithoutCounters_IsInconsistent()
+    {
+        var folder = Path.Combine(_work, "nocounters");
+        WriteTrx(folder, 1, 1, 0, [], file: "ok.trx");
+        File.WriteAllText(Path.Combine(folder, "bare.trx"),
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary outcome=\"Completed\"/></TestRun>");
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse("a report that doesn't say what ran can't vouch for a pass");
+    }
+
+    [Theory]
+    [InlineData("total=\"1\" passed=\"1\" failed=\"oops\"")]
+    [InlineData("total=\"1\" passed=\"1\" inconclusive=\"-1\"")]
+    [InlineData("passed=\"1\"")]
+    public void ParseTestResults_MalformedCounters_AreInconsistent(string attributes)
+    {
+        var folder = Path.Combine(_work, "malformed");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters {attributes}/></ResultSummary></TestRun>");
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
+    }
+
+    [Fact]
+    public void OpenToContainer_OpensTheMountedFolders_AndClosesTheParent()
+    {
+        var root = Path.Combine(_work, "perm");
+        var src = Path.Combine(root, "src");
+        Directory.CreateDirectory(Path.Combine(src, "App"));
+        File.WriteAllText(Path.Combine(src, "App", "Program.cs"), "x");
+
+        BuildChecker.OpenToContainer(root, src);
+
+        if (OperatingSystem.IsWindows())
+        {
+            File.ReadAllText(Path.Combine(src, "App", "Program.cs")).Should().Be("x", "Windows paths are left as they are");
+            return;
+        }
+        File.GetUnixFileMode(root).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        File.GetUnixFileMode(Path.Combine(src, "App")).HasFlag(UnixFileMode.OtherWrite | UnixFileMode.OtherExecute).Should().BeTrue();
+        File.GetUnixFileMode(Path.Combine(src, "App", "Program.cs")).HasFlag(UnixFileMode.OtherWrite).Should().BeTrue();
     }
 
     [Fact]

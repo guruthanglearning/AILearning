@@ -254,7 +254,7 @@ public class OrchestratorBuildCheckTests
     }
 
     [Fact]
-    public async Task RecheckThatCantRun_KeepsThePassWithANote()
+    public async Task RecheckThatCantRun_DropsTheEarlierPass()
     {
         _fingerprints = true;
         _devOps = "### File: NuGet.Config\n```xml\n<configuration />\n```\n";
@@ -263,8 +263,11 @@ public class OrchestratorBuildCheckTests
 
         var response = await Build().RunAsync(Request());
 
-        response.BuildCheck!.Status.Should().Be(BuildCheckStatus.Passed);
-        response.BuildCheck.Reason.Should().Contain("couldn't be checked again: NuGet.Config sets its own NuGet sources");
+        response.BuildCheck!.Status.Should().Be(BuildCheckStatus.Skipped, "the pass was for files DevOps has since changed");
+        response.BuildCheck.Reason.Should().Contain("NuGet.Config sets its own NuGet sources")
+            .And.Contain("An earlier version passed (attempt 1), but the current files weren't checked");
+        response.Artifacts["BuildReport"].Should().Contain("**not** compiled or tested");
+        _verifier!.Context["BuildCheck"].Should().Contain("**not** compiled or tested");
     }
 
     [Fact]
@@ -272,6 +275,18 @@ public class OrchestratorBuildCheckTests
     {
         OrchestratorService.Settle(CompileError, Passed, "n").Should().Be(Passed);
         OrchestratorService.Settle(BuildCheckResult.Skipped("a"), BuildCheckResult.Skipped("b"), "n").Reason.Should().Be("b");
+    }
+
+    [Fact]
+    public void Settle_KeepsAFailureWithItsOwnFingerprint()
+    {
+        var failed = CompileError with { InputFingerprint = "checked" };
+
+        var settled = OrchestratorService.Settle(failed, BuildCheckResult.Skipped("no Docker") with { InputFingerprint = "unchecked" }, "Revised");
+
+        settled.Status.Should().Be(BuildCheckStatus.BuildFailed);
+        settled.InputFingerprint.Should().Be("checked");
+        settled.Reason.Should().Be("Revised: no Docker.");
     }
 
     [Theory]

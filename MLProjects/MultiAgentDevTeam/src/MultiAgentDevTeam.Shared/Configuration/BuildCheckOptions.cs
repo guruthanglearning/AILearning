@@ -23,8 +23,8 @@ public class BuildCheckOptions
     public string Cpus { get; set; } = "2";
     public string Memory { get; set; } = "2g";
 
-    /// <summary>Docker volume that caches NuGet packages between checks.</summary>
-    public string NuGetCacheVolume { get; set; } = "madt-build-nuget";
+    /// <summary>The only package source restore may use, whatever the project asks for.</summary>
+    public string PackageSource { get; set; } = "https://api.nuget.org/v3/index.json";
 
     /// <summary>The docker CLI to call.</summary>
     public string DockerPath { get; set; } = "docker";

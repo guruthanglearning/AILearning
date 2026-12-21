@@ -532,17 +532,23 @@ public class OrchestratorService : IOrchestratorService
     }
 
     /// <summary>
-    /// The result that stands after <paramref name="next"/>: normally the newest, but a check that couldn't
-    /// run leaves the last real result in place, with a note, so a failure (or a pass) isn't silently lost.
+    /// The result that stands after <paramref name="next"/>: normally the newest. When it couldn't run, an
+    /// earlier failure stands (a change nobody could check doesn't clear it), but an earlier pass doesn't:
+    /// it was for files that have since changed, so the outcome is Skipped, with a note about the pass.
     /// </summary>
-    public static BuildCheckResult Settle(BuildCheckResult last, BuildCheckResult next, string note) =>
-        next.Ran || !last.Ran
-            ? next
-            : last with
+    public static BuildCheckResult Settle(BuildCheckResult last, BuildCheckResult next, string note)
+    {
+        if (next.Ran || !last.Ran) return next;
+        if (last.Status != BuildCheckStatus.Passed)
+            return last with
             {
-                Reason = string.Join(" ", new[] { last.Reason, $"{note}: {next.Reason}." }.Where(r => !string.IsNullOrEmpty(r))),
-                InputFingerprint = next.InputFingerprint
+                Reason = string.Join(" ", new[] { last.Reason, $"{note}: {next.Reason}." }.Where(r => !string.IsNullOrEmpty(r)))
             };
+        return next with
+        {
+            Reason = $"{next.Reason}. An earlier version passed (attempt {last.Attempt}), but the current files weren't checked"
+        };
+    }
 
     private static void SaveBuildReport(ArtifactStore store, BuildCheckResult result, List<string> history) =>
         store.Set(new Artifact

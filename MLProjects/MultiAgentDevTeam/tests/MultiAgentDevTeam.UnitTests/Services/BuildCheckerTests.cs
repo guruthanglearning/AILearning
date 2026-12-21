@@ -120,6 +120,44 @@ public class BuildCheckerTests : IDisposable
             new ProjectFile("Program.cs", "// <Target> in a comment of a .cs file doesn't count")
         ]).Should().BeNull();
 
+    [Theory]
+    [InlineData("ftp://feed/index.json")]
+    [InlineData("not a url")]
+    [InlineData("https://feed/it's")]
+    public async Task UnusablePackageSource_Skips(string source)
+    {
+        var result = await Check(Checker(o => o.PackageSource = source));
+
+        result.Status.Should().Be(BuildCheckStatus.Skipped);
+        result.Reason.Should().Contain("PackageSource");
+        _runner.Calls.Should().NotContain(c => c[0] == "run");
+    }
+
+    [Fact]
+    public async Task InconsistentTestReports_FailTheRun()
+    {
+        _runner.Container = Container.Restored(outDir =>
+        {
+            // 5 passed out of a total of 2
+            WriteTrx(Path.Combine(outDir, "tests"), total: 2, passed: 5, failed: 0, failures: []);
+            return new ProcessResult(0, "");
+        });
+
+        var result = await Check(Checker(), tests: Tests);
+
+        result.Status.Should().Be(BuildCheckStatus.TestsFailed);
+        result.Reason.Should().Contain("inconsistent");
+    }
+
+    [Fact]
+    public void ParseTestResults_FailuresTheCountersDontCount_AreInconsistent()
+    {
+        var folder = Path.Combine(_work, "contradict");
+        WriteTrx(folder, total: 1, passed: 1, failed: 0, failures: [("T.One", "boom")]);
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
+    }
+
     [Fact]
     public async Task DockerNotInstalled_Skips()
     {
@@ -463,12 +501,13 @@ public class BuildCheckerTests : IDisposable
     [Fact]
     public async Task StagesFilesAndAGeneratedSolution_ThenDeletesTheWorkFolder()
     {
-        string? slnx = null, script = null;
+        string? slnx = null, script = null, restoreScript = null;
         var files = new List<string>();
         _runner.Container = Container.Passing(inspect: root =>
         {
             slnx ??= File.ReadAllText(Path.Combine(root, "check", BuildChecker.SolutionName));
             script ??= File.ReadAllText(Path.Combine(root, "check", "test.sh"));
+            restoreScript ??= File.ReadAllText(Path.Combine(root, "check", "restore.sh"));
             files.AddRange(Directory.EnumerateFiles(Path.Combine(root, "src"), "*", SearchOption.AllDirectories)
                 .Select(f => Path.GetRelativePath(Path.Combine(root, "src"), f).Replace('\\', '/')));
         });
@@ -478,6 +517,7 @@ public class BuildCheckerTests : IDisposable
         slnx.Should().Contain("<Project Path=\"../src/src/App/App.csproj\" />")
             .And.Contain("<Project Path=\"../src/tests/App.Tests/App.Tests.csproj\" />");
         script.Should().NotContain("\r").And.Contain("--no-build").And.Contain("XPlat Code Coverage").And.Contain("exit 4");
+        restoreScript.Should().Contain("--source 'https://api.nuget.org/v3/index.json'");
         files.Should().BeEquivalentTo(["src/App/App.csproj", "src/App/Program.cs", "tests/App.Tests/App.Tests.csproj"]);
         Directory.EnumerateDirectories(_work).Should().BeEmpty("the work folder is deleted after the check");
     }
@@ -514,10 +554,13 @@ public class BuildCheckerTests : IDisposable
 
         var runs = _runner.Calls.Where(c => c[0] == "run").ToList();
         runs.Should().HaveCount(2);
+        var volume = runs[0].Single(a => a.StartsWith("type=volume,")).Split(',')[1]["source=".Length..];
+        volume.Should().StartWith("madt-build-pkgs-");
         runs[0].Should().NotContain("--network").And.EndWith("/check/restore.sh")
-            .And.Contain("type=volume,source=madt-build-nuget,target=/root/.nuget/packages");
+            .And.Contain($"type=volume,source={volume},target=/root/.nuget/packages");
         runs[1].Should().ContainInConsecutiveOrder("--network", "none").And.EndWith("/check/test.sh")
-            .And.Contain("type=volume,source=madt-build-nuget,target=/root/.nuget/packages,readonly");
+            .And.Contain($"type=volume,source={volume},target=/root/.nuget/packages,readonly");
+        _runner.Calls.Should().ContainSingle(c => c[0] == "volume").Which.Should().Equal("volume", "rm", "-f", volume);
         runs.Should().AllSatisfy(r => r.Should()
             .ContainInConsecutiveOrder("--cap-drop", "ALL")
             .And.ContainInConsecutiveOrder("--memory", "2g")
@@ -529,7 +572,7 @@ public class BuildCheckerTests : IDisposable
     [Fact]
     public void ContainerArguments_InAContainer_UseDaemonPaths()
     {
-        var args = Checker().ContainerArguments("n", "/run/desktop/mnt/host/c/Temp/.madt-build/abc", "test");
+        var args = Checker().ContainerArguments("n", "/run/desktop/mnt/host/c/Temp/.madt-build/abc", "pkgs", "test");
 
         args.Should().Contain("type=bind,source=/run/desktop/mnt/host/c/Temp/.madt-build/abc/check,target=/check,readonly");
     }
@@ -593,6 +636,24 @@ public class BuildCheckerTests : IDisposable
         BuildChecker.ToDaemonPath(host, "/run/desktop/mnt/host/").Should().Be(expected);
 
     // ── Fingerprint ────────────────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData("Dockerfile", false)]
+    [InlineData("src/App/Dockerfile", false)]
+    [InlineData(".dockerignore", false)]
+    [InlineData(".github/workflows/ci.yml", false)]
+    [InlineData("DockerfileHelper.cs", true)]
+    [InlineData("Dockerfile.cs", true)]
+    [InlineData("k8s/deployment.yaml", true)]
+    [InlineData("tests/App.Tests/fixture.txt", true)]
+    public void Fingerprint_ExcludesOnlyFilesThatCantAffectTheBuild(string path, bool counts)
+    {
+        var baseline = BuildChecker.Fingerprint([new ProjectFile("src/App/App.csproj", "<Project/>")]);
+
+        var withFile = BuildChecker.Fingerprint([new ProjectFile("src/App/App.csproj", "<Project/>"), new ProjectFile(path, "x")]);
+
+        (withFile != baseline).Should().Be(counts);
+    }
 
     [Fact]
     public void Fingerprint_ChangesWithBuildInputsOnly()
@@ -674,6 +735,25 @@ public class BuildCheckerTests : IDisposable
 
         BuildChecker.ParseCoverage(folder).Should().BeNull();
         BuildChecker.ParseCoverage(Path.Combine(_work, "missing")).Should().BeNull();
+    }
+
+    [Fact]
+    public void ParseCoverage_StopsAtTheLineLimit()
+    {
+        // Five reports, each well under the per-file size limit, together just over the line limit
+        var folder = Path.Combine(_work, "toomany");
+        var perReport = BuildChecker.MaxCoverageLines / 5 + 1;
+        for (var r = 0; r < 5; r++)
+        {
+            var dir = Path.Combine(folder, $"r{r}");
+            Directory.CreateDirectory(dir);
+            var lines = string.Concat(Enumerable.Range(1, perReport).Select(i => $"<line number=\"{i}\" hits=\"1\"/>"));
+            File.WriteAllText(Path.Combine(dir, "coverage.cobertura.xml"),
+                $"<coverage><packages><package><classes><class filename=\"F{r}.cs\"><lines>{lines}</lines></class></classes></package></packages></coverage>");
+            new FileInfo(Path.Combine(dir, "coverage.cobertura.xml")).Length.Should().BeLessThan(BuildChecker.MaxReportBytes);
+        }
+
+        BuildChecker.ParseCoverage(folder).Should().BeNull();
     }
 
     [Fact]

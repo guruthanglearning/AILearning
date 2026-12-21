@@ -27,12 +27,14 @@ public interface IBuildChecker
 /// Stages the agents' files and runs two containers on them: <c>dotnet restore</c>, which needs the network
 /// for NuGet, then <c>dotnet build</c> and <c>dotnet test</c> with coverage and no network. Generated code
 /// never runs on the host. Project files with custom MSBuild logic aren't checked at all, because restore
-/// evaluates them while the network is on.
+/// evaluates them while the network is on; restore is also pinned to one package source, and packages go to
+/// a Docker volume of this check's own, so nothing one check restores is used by another.
 /// <para>
 /// Each check gets a work folder with three parts: <c>src/</c> (the project, writable), <c>check/</c> (the
 /// scripts and the generated solution, read-only) and <c>out/</c> (logs, TRX and Cobertura). Whether the build
-/// and the tests passed comes from the container's exit code, set by the read-only script, so generated code
-/// can't fake a pass by rewriting result files; the files only add detail.
+/// and <c>dotnet test</c> succeeded comes from the container's exit code, set by the read-only script, so
+/// generated code can't turn a failure into a pass by rewriting files. The test counts and coverage come from
+/// reports in <c>out/</c>, which the tests could in principle alter, so they're checked for consistency.
 /// </para>
 /// </summary>
 public partial class BuildChecker : IBuildChecker
@@ -50,12 +52,18 @@ public partial class BuildChecker : IBuildChecker
 
     private const int MaxReports = 100;
 
+    /// <summary>All the reports of one check together; beyond it the rest are ignored.</summary>
+    public const long MaxTotalReportBytes = 128L * 1024 * 1024;
+
+    /// <summary>Distinct source lines tracked for coverage; beyond it coverage is reported as not measured.</summary>
+    public const int MaxCoverageLines = 2_000_000;
+
     private static readonly TimeSpan DockerQueryTimeout = TimeSpan.FromSeconds(60);
 
-    // LF only: they run under sh in a Linux container
+    // LF only: they run under sh in a Linux container. {source} is the configured package source
     private const string RestoreScript =
         "cd /src\n" +
-        "dotnet restore /check/" + SolutionName + " -nologo > /out/restore.log 2>&1\n" +
+        "dotnet restore /check/" + SolutionName + " -nologo --source '{source}' > /out/restore.log 2>&1\n" +
         "rc=$?\n" +
         "chmod -R a+rwX /src /out 2>/dev/null\n" +
         "if [ $rc -ne 0 ]; then exit 3; fi\n" +
@@ -112,11 +120,17 @@ public partial class BuildChecker : IBuildChecker
         var docker = await CheckDockerAsync(progress, ct);
         if (docker is not null) return docker;
 
+        if (!Uri.TryCreate(_options.PackageSource, UriKind.Absolute, out var source)
+            || source.Scheme is not ("https" or "http") || _options.PackageSource.Contains('\''))
+            return BuildCheckResult.Skipped($"BuildCheck:PackageSource '{_options.PackageSource}' isn't an http(s) URL");
+
         var name = $"{sessionId:N}-{attempt}-{Guid.NewGuid():N}";
         var folders = WorkFolders(name);
         if (folders is null)
             return BuildCheckResult.Skipped("the build work folder isn't reachable from this service and from Docker");
         var (local, daemon) = folders.Value;
+        // This check's own package folder: created by the first container, removed below
+        var packages = $"madt-build-pkgs-{Guid.NewGuid():N}";
 
         var stopwatch = Stopwatch.StartNew();
         try
@@ -130,14 +144,14 @@ public partial class BuildChecker : IBuildChecker
             Directory.CreateDirectory(outDir);
             await ProjectWriter.WriteFilesAsync(src, files, ct);
             await WriteLfAsync(Path.Combine(check, SolutionName), GeneratedSolution(projects), ct);
-            await WriteLfAsync(Path.Combine(check, "restore.sh"), RestoreScript, ct);
+            await WriteLfAsync(Path.Combine(check, "restore.sh"), RestoreScript.Replace("{source}", _options.PackageSource), ct);
             await WriteLfAsync(Path.Combine(check, "test.sh"), TestScript, ct);
 
-            var restore = await RunContainerAsync(daemon, sessionId, attempt, "restore", ct);
+            var restore = await RunContainerAsync(daemon, packages, sessionId, attempt, "restore", ct);
             var result = ReadRestore(outDir, restore);
             if (result is null)
             {
-                var test = await RunContainerAsync(daemon, sessionId, attempt, "test", ct);
+                var test = await RunContainerAsync(daemon, packages, sessionId, attempt, "test", ct);
                 result = ReadBuildAndTests(outDir, test, expectTests);
             }
 
@@ -150,6 +164,7 @@ public partial class BuildChecker : IBuildChecker
         }
         finally
         {
+            await RemoveVolumeAsync(packages);
             if (!_options.KeepWorkFolders) TryDelete(local);
         }
     }
@@ -162,7 +177,8 @@ public partial class BuildChecker : IBuildChecker
 
     /// <summary>
     /// A hash of the files that can change the build's outcome, so the orchestrator can tell whether DevOps
-    /// changed them after the check. Docs, Dockerfiles, YAML and scripts don't count.
+    /// changed them after the check. That's every file except the few that can't be compiled or read by a
+    /// test: files named exactly Dockerfile or .dockerignore, and anything under the top-level .github/.
     /// </summary>
     public static string Fingerprint(IEnumerable<ProjectFile> files)
     {
@@ -179,13 +195,12 @@ public partial class BuildChecker : IBuildChecker
     public static string Fingerprint(string requirement, IReadOnlyDictionary<ArtifactType, string> artifacts) =>
         Fingerprint(StagedFiles(requirement, artifacts));
 
-    private static readonly string[] NonBuildExtensions = [".md", ".yml", ".yaml", ".sh", ".ps1", ".txt", ".dockerignore", ".gitignore"];
-
     private static bool IsBuildInput(string path)
     {
         var name = Path.GetFileName(path);
-        return !name.StartsWith("Dockerfile", StringComparison.OrdinalIgnoreCase)
-               && !NonBuildExtensions.Any(e => name.EndsWith(e, StringComparison.OrdinalIgnoreCase));
+        return !name.Equals("Dockerfile", StringComparison.OrdinalIgnoreCase)
+               && !name.Equals(".dockerignore", StringComparison.OrdinalIgnoreCase)
+               && !path.StartsWith(".github/", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsProject(string path) => path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase);
@@ -255,10 +270,11 @@ public partial class BuildChecker : IBuildChecker
             : BuildCheckResult.Skipped($"the image {_options.Image} couldn't be pulled ({(pull.TimedOut ? "timed out" : FirstLine(pull.Output))})");
     }
 
-    private async Task<ProcessResult> RunContainerAsync(string daemonFolder, Guid sessionId, int attempt, string phase, CancellationToken ct)
+    private async Task<ProcessResult> RunContainerAsync(
+        string daemonFolder, string packages, Guid sessionId, int attempt, string phase, CancellationToken ct)
     {
         var name = $"madt-build-{sessionId.ToString("N")[..8]}-{attempt}-{phase}-{Guid.NewGuid().ToString("N")[..12]}";
-        var args = ContainerArguments(name, daemonFolder, phase);
+        var args = ContainerArguments(name, daemonFolder, packages, phase);
         var timeout = TimeSpan.FromSeconds(_options.TimeoutSeconds);
 
         _logger.LogInformation("Build check {Phase} for session {SessionId} in container {Container}", phase, sessionId, name);
@@ -277,6 +293,14 @@ public partial class BuildChecker : IBuildChecker
         }
     }
 
+    private async Task RemoveVolumeAsync(string volume)
+    {
+        // Missing is fine: the check may have stopped before a container created it
+        var removed = await _runner.RunAsync(_options.DockerPath, ["volume", "rm", "-f", volume], DockerQueryTimeout, CancellationToken.None);
+        if (!removed.Succeeded)
+            _logger.LogWarning("Couldn't remove package volume {Volume}: {Output}", volume, FirstLine(removed.Output));
+    }
+
     private async Task RemoveContainerAsync(string name)
     {
         var removed = await _runner.RunAsync(_options.DockerPath, ["rm", "-f", name], DockerQueryTimeout, CancellationToken.None);
@@ -286,9 +310,9 @@ public partial class BuildChecker : IBuildChecker
 
     /// <summary>
     /// The <c>docker run</c> arguments for one phase. <c>--mount</c> rather than <c>-v</c>: a missing source
-    /// folder is an error instead of a new empty folder. Only restore has network or a writable package cache.
+    /// folder is an error instead of a new empty folder. Only restore has network or writable packages.
     /// </summary>
-    public List<string> ContainerArguments(string name, string daemonFolder, string phase)
+    public List<string> ContainerArguments(string name, string daemonFolder, string packagesVolume, string phase)
     {
         var restore = phase == "restore";
         var args = new List<string>
@@ -299,7 +323,7 @@ public partial class BuildChecker : IBuildChecker
             "--mount", $"type=bind,source={JoinDaemon(daemonFolder, "src")},target=/src",
             "--mount", $"type=bind,source={JoinDaemon(daemonFolder, "check")},target=/check,readonly",
             "--mount", $"type=bind,source={JoinDaemon(daemonFolder, "out")},target=/out",
-            "--mount", $"type=volume,source={_options.NuGetCacheVolume},target=/root/.nuget/packages{(restore ? "" : ",readonly")}",
+            "--mount", $"type=volume,source={packagesVolume},target=/root/.nuget/packages{(restore ? "" : ",readonly")}",
             "-e", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "-e", "DOTNET_NOLOGO=1", "-e", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1"
         };
         if (!restore) args.AddRange(["--network", "none"]);
@@ -409,7 +433,13 @@ public partial class BuildChecker : IBuildChecker
 
         string? reason = null;
         var failed = container.ExitCode == ExitTestsFailed || tests.Failed > 0;
-        if (container.ExitCode == ExitTestsFailed && tests.Failed == 0)
+        if (!tests.Consistent)
+        {
+            // Counts that don't add up can't vouch for anything, whatever dotnet test returned
+            failed = true;
+            reason = "the test reports are inconsistent (their counts don't add up), so the run can't be trusted";
+        }
+        else if (container.ExitCode == ExitTestsFailed && tests.Failed == 0)
             reason = $"dotnet test failed: {LastLines(ReadLogTail(Path.Combine(outDir, "test.log")))}";
         else if (!failed && executed == 0 && expectTests)
         {
@@ -488,7 +518,7 @@ public partial class BuildChecker : IBuildChecker
             .Take(BuildCheckResult.MaxListed)
             .ToList();
 
-    public record TestCounts(int Total, int Passed, int Failed, int Skipped, List<FailedTest> FailedTests);
+    public record TestCounts(int Total, int Passed, int Failed, int Skipped, List<FailedTest> FailedTests, bool Consistent = true);
 
     private static readonly XNamespace Trx = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
 
@@ -496,6 +526,7 @@ public partial class BuildChecker : IBuildChecker
     public static TestCounts ParseTestResults(string folder)
     {
         int total = 0, passed = 0, failed = 0, skipped = 0;
+        var consistent = true;
         var failures = new List<FailedTest>();
 
         foreach (var doc in LoadReports(folder, "*.trx"))
@@ -503,10 +534,11 @@ public partial class BuildChecker : IBuildChecker
             var counters = doc.Descendants(Trx + "Counters").FirstOrDefault();
             if (counters is not null)
             {
-                total += Count(counters, "total");
-                passed += Count(counters, "passed");
-                failed += Count(counters, "failed") + Count(counters, "error") + Count(counters, "timeout") + Count(counters, "aborted");
-                skipped += Count(counters, "notExecuted");
+                int t = Count(counters, "total"), p = Count(counters, "passed"), s = Count(counters, "notExecuted");
+                var f = Count(counters, "failed") + Count(counters, "error") + Count(counters, "timeout") + Count(counters, "aborted");
+                // Every test is counted once: passed, failed or skipped can't add up to more than the total
+                if (p + f + s > t) consistent = false;
+                total += t; passed += p; failed += f; skipped += s;
             }
 
             foreach (var result in doc.Descendants(Trx + "UnitTestResult")
@@ -517,7 +549,9 @@ public partial class BuildChecker : IBuildChecker
                 failures.Add(new FailedTest((string?)result.Attribute("testName") ?? "unknown test", Shorten(message)));
             }
         }
-        return new TestCounts(total, passed, failed, skipped, failures);
+        // A listed failure that the counters don't count is a report that contradicts itself
+        if (failures.Count > failed) consistent = false;
+        return new TestCounts(total, passed, failed, skipped, failures, consistent);
     }
 
     private static int Count(XElement counters, string name) =>
@@ -529,7 +563,9 @@ public partial class BuildChecker : IBuildChecker
     /// </summary>
     public static double? ParseCoverage(string folder)
     {
-        var lines = new Dictionary<string, bool>(StringComparer.Ordinal);
+        // One entry per source file, holding its line numbers: memory grows with lines, not with path length
+        var files = new Dictionary<string, Dictionary<int, bool>>(StringComparer.Ordinal);
+        var tracked = 0;
         foreach (var doc in LoadReports(folder, "coverage.cobertura.xml"))
         {
             var source = doc.Descendants("source").FirstOrDefault()?.Value.Trim() ?? string.Empty;
@@ -537,15 +573,23 @@ public partial class BuildChecker : IBuildChecker
             {
                 var file = (string?)cls.Attribute("filename") ?? string.Empty;
                 var key = Path.IsPathRooted(file) ? file : $"{source.TrimEnd('/', '\\')}/{file}";
+                if (!files.TryGetValue(key, out var lines)) files[key] = lines = new Dictionary<int, bool>();
                 foreach (var line in cls.Elements("lines").Elements("line"))
                 {
-                    var id = $"{key}:{(string?)line.Attribute("number")}";
+                    if (!int.TryParse((string?)line.Attribute("number"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)) continue;
                     var hit = long.TryParse((string?)line.Attribute("hits"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var hits) && hits > 0;
-                    lines[id] = lines.GetValueOrDefault(id) || hit;
+                    if (lines.TryGetValue(number, out var covered))
+                    {
+                        lines[number] = covered || hit;
+                        continue;
+                    }
+                    // Far more lines than any generated project has: give up rather than grow without bound
+                    if (++tracked > MaxCoverageLines) return null;
+                    lines[number] = hit;
                 }
             }
         }
-        return lines.Count == 0 ? null : Math.Round(100.0 * lines.Values.Count(v => v) / lines.Count, 1);
+        return tracked == 0 ? null : Math.Round(100.0 * files.Values.Sum(l => l.Values.Count(v => v)) / tracked, 1);
     }
 
     /// <summary>
@@ -555,7 +599,9 @@ public partial class BuildChecker : IBuildChecker
     /// </summary>
     private static IEnumerable<XDocument> LoadReports(string folder, string pattern)
     {
-        if (!Directory.Exists(folder)) yield break;
+        // The container creates out/tests, so it could make it a link: only a real folder inside a real out/ is read
+        if (!Directory.Exists(folder) || IsLink(folder) || IsLink(Path.GetDirectoryName(Path.GetFullPath(folder))!)) yield break;
+        long totalBytes = 0;
 
         var options = new EnumerationOptions
         {
@@ -569,7 +615,9 @@ public partial class BuildChecker : IBuildChecker
         foreach (var file in Directory.EnumerateFiles(folder, pattern, options).Take(MaxReports))
         {
             if (Path.GetRelativePath(folder, file).Replace('\\', '/').Split('/').Contains("In")) continue;
-            if (new FileInfo(file).Length > MaxReportBytes) continue;
+            var info = new FileInfo(file);
+            if (info.LinkTarget is not null || info.Length > MaxReportBytes) continue;
+            if ((totalBytes += info.Length) > MaxTotalReportBytes) yield break;
 
             XDocument? doc;
             try
@@ -583,6 +631,12 @@ public partial class BuildChecker : IBuildChecker
             }
             if (doc is not null) yield return doc;
         }
+    }
+
+    private static bool IsLink(string path)
+    {
+        var info = new DirectoryInfo(path);
+        return info.Attributes.HasFlag(FileAttributes.ReparsePoint) || info.LinkTarget is not null;
     }
 
     private static string Shorten(string text)

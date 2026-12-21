@@ -858,6 +858,51 @@ public class BuildCheckerTests : IDisposable
         BuildChecker.ParseTestResults(folder).Total.Should().Be(1);
     }
 
+    [Fact]
+    public void ParseTestResults_ATotalTheOutcomesDontAccountFor_IsInconsistent()
+    {
+        var folder = Path.Combine(_work, "unaccounted");
+        WriteTrx(folder, total: 10, passed: 0, failed: 0, failures: []);
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse("ten tests with no outcome can't be a pass");
+    }
+
+    [Fact]
+    public void ParseTestResults_OtherFailingOutcomes_CountAsFailures()
+    {
+        var folder = Path.Combine(_work, "outcomes");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters total=\"4\" passed=\"1\" inconclusive=\"1\" notRunnable=\"1\" notExecuted=\"1\" failed=\"0\"/></ResultSummary></TestRun>");
+
+        var counts = BuildChecker.ParseTestResults(folder);
+
+        counts.Consistent.Should().BeTrue();
+        counts.Failed.Should().Be(2);
+        counts.Skipped.Should().Be(1);
+    }
+
+    [Fact]
+    public void ParseTestResults_SkipsEmptyFiles()
+    {
+        // A named pipe has length 0 like an empty file; opening one would block, so neither is opened
+        var folder = Path.Combine(_work, "empty");
+        WriteTrx(folder, 1, 1, 0, [], file: "ok.trx");
+        File.WriteAllText(Path.Combine(folder, "empty.trx"), "");
+
+        BuildChecker.ParseTestResults(folder).Total.Should().Be(1);
+    }
+
+    [Fact]
+    public void ReadLogTail_AnEmptyFile_IsEmpty()
+    {
+        Directory.CreateDirectory(_work);
+        var path = Path.Combine(_work, "empty.log");
+        File.WriteAllText(path, "");
+
+        BuildChecker.ReadLogTail(path).Should().BeEmpty();
+    }
+
     // ── Helpers ────────────────────────────────────────────────────────────────
 
     private static void WriteCobertura(string folder, (string File, int Line, int Hits)[] lines)

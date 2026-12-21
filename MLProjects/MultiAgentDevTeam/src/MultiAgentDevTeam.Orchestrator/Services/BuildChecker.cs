@@ -488,7 +488,7 @@ public partial class BuildChecker : IBuildChecker
         try
         {
             var info = new FileInfo(path);
-            if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint)) return string.Empty;
+            if (!IsPlainFile(info)) return string.Empty;
             using var stream = info.OpenRead();
             if (stream.Length > MaxLogBytes) stream.Seek(-MaxLogBytes, SeekOrigin.End);
             using var reader = new StreamReader(stream, Encoding.UTF8);
@@ -538,10 +538,12 @@ public partial class BuildChecker : IBuildChecker
             if (counters is not null)
             {
                 // long: each counter is at most int.MaxValue, so these sums can't overflow
-                long t = Count(counters, "total"), p = Count(counters, "passed"), s = Count(counters, "notExecuted");
-                var f = Count(counters, "failed") + Count(counters, "error") + Count(counters, "timeout") + Count(counters, "aborted");
-                // Every test is counted once: passed, failed or skipped can't add up to more than the total
-                if (p + f + s > t) consistent = false;
+                long t = Count(counters, "total"), s = Count(counters, "notExecuted");
+                var p = PassedOutcomes.Sum(o => Count(counters, o));
+                var f = FailedOutcomes.Sum(o => Count(counters, o));
+                // Every test has exactly one outcome: a total the outcomes don't account for (or exceed) is a
+                // report that can't vouch for anything, e.g. total=10 with nothing passed, failed or skipped
+                if (p + f + s != t) consistent = false;
                 total += t; passed += p; failed += f; skipped += s;
             }
 
@@ -559,6 +561,12 @@ public partial class BuildChecker : IBuildChecker
         if (total > int.MaxValue) consistent = false;
         return new TestCounts(Clamp(total), Clamp(passed), Clamp(failed), Clamp(skipped), failures, consistent);
     }
+
+    /// <summary>TRX outcome counters that count as a pass; with notExecuted (skipped), every other outcome is a failure.</summary>
+    private static readonly string[] PassedOutcomes = ["passed", "warning", "completed"];
+
+    private static readonly string[] FailedOutcomes =
+        ["failed", "error", "timeout", "aborted", "inconclusive", "passedButRunAborted", "notRunnable", "disconnected", "inProgress", "pending"];
 
     private static int Clamp(long value) => (int)Math.Min(value, int.MaxValue);
 
@@ -581,9 +589,11 @@ public partial class BuildChecker : IBuildChecker
         {
             var source = (doc.Descendants("source").FirstOrDefault()?.Value.Trim() ?? string.Empty).TrimEnd('/', '\\');
             if (!roots.TryGetValue(source, out var root)) roots[source] = root = roots.Count;
+            // Built once per report, not per class: a long root repeated for every filename would multiply allocations
+            var prefix = source.Length > 0 ? source.Replace('\\', '/') + "/" : null;
             foreach (var cls in doc.Descendants("class"))
             {
-                var key = CoverageKey(source, root, (string?)cls.Attribute("filename") ?? string.Empty);
+                var key = CoverageKey(prefix, root, (string?)cls.Attribute("filename") ?? string.Empty);
                 files.TryGetValue(key, out var lines);
                 foreach (var line in cls.Elements("lines").Elements("line"))
                 {
@@ -614,12 +624,11 @@ public partial class BuildChecker : IBuildChecker
     /// absolute one under that root is made relative, so <c>/src/App.cs</c> and <c>App.cs</c> under
     /// <c>/src</c> are one file. Any other absolute filename stands on its own (root -1).
     /// </summary>
-    private static (int Root, string File) CoverageKey(string source, int root, string file)
+    private static (int Root, string File) CoverageKey(string? prefix, int root, string file)
     {
-        if (!Path.IsPathRooted(file)) return (root, file.Replace('\\', '/'));
         var normalized = file.Replace('\\', '/');
-        var prefix = source.Replace('\\', '/') + "/";
-        return source.Length > 0 && normalized.StartsWith(prefix, StringComparison.Ordinal)
+        if (!Path.IsPathRooted(file)) return (root, normalized);
+        return prefix is not null && normalized.StartsWith(prefix, StringComparison.Ordinal)
             ? (root, normalized[prefix.Length..])
             : (-1, normalized);
     }
@@ -648,7 +657,7 @@ public partial class BuildChecker : IBuildChecker
         {
             if (Path.GetRelativePath(folder, file).Replace('\\', '/').Split('/').Contains("In")) continue;
             var info = new FileInfo(file);
-            if (info.LinkTarget is not null || info.Length > MaxReportBytes) continue;
+            if (!IsPlainFile(info) || info.Length > MaxReportBytes) continue;
             if ((totalBytes += info.Length) > MaxTotalReportBytes) yield break;
 
             XDocument? doc;
@@ -664,6 +673,15 @@ public partial class BuildChecker : IBuildChecker
             if (doc is not null) yield return doc;
         }
     }
+
+    /// <summary>
+    /// A file that's safe to open: present, not a link, and not empty. Opening a named pipe the container made
+    /// would block the orchestrator with no timeout; a pipe or socket always has length 0, and with every
+    /// capability dropped the container can't create devices. The container has exited before anything is
+    /// read, so the file can't be swapped between this check and the read.
+    /// </summary>
+    private static bool IsPlainFile(FileInfo info) =>
+        info.Exists && !info.Attributes.HasFlag(FileAttributes.ReparsePoint) && info.LinkTarget is null && info.Length > 0;
 
     private static bool IsLink(string path)
     {

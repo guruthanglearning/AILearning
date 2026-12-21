@@ -23,7 +23,10 @@ public class BuildCheckOptions
     public string Cpus { get; set; } = "2";
     public string Memory { get; set; } = "2g";
 
-    /// <summary>The only package source restore may use, whatever the project asks for.</summary>
+    /// <summary>
+    /// The NuGet source restore is given (<c>dotnet restore --source</c>), in place of any the project names.
+    /// It isn't a network allowlist: the restore container can still reach the network.
+    /// </summary>
     public string PackageSource { get; set; } = "https://api.nuget.org/v3/index.json";
 
     /// <summary>The docker CLI to call.</summary>

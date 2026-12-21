@@ -58,6 +58,9 @@ public partial class BuildChecker : IBuildChecker
     /// <summary>Distinct source lines tracked for coverage; beyond it coverage is reported as not measured.</summary>
     public const int MaxCoverageLines = 2_000_000;
 
+    /// <summary>Distinct source files tracked for coverage; beyond it coverage is reported as not measured.</summary>
+    public const int MaxCoverageFiles = 100_000;
+
     private static readonly TimeSpan DockerQueryTimeout = TimeSpan.FromSeconds(60);
 
     // LF only: they run under sh in a Linux container. {source} is the configured package source
@@ -525,7 +528,7 @@ public partial class BuildChecker : IBuildChecker
     /// <summary>Totals and failing tests across every TRX file (one per test project).</summary>
     public static TestCounts ParseTestResults(string folder)
     {
-        int total = 0, passed = 0, failed = 0, skipped = 0;
+        long total = 0, passed = 0, failed = 0, skipped = 0;
         var consistent = true;
         var failures = new List<FailedTest>();
 
@@ -534,7 +537,8 @@ public partial class BuildChecker : IBuildChecker
             var counters = doc.Descendants(Trx + "Counters").FirstOrDefault();
             if (counters is not null)
             {
-                int t = Count(counters, "total"), p = Count(counters, "passed"), s = Count(counters, "notExecuted");
+                // long: each counter is at most int.MaxValue, so these sums can't overflow
+                long t = Count(counters, "total"), p = Count(counters, "passed"), s = Count(counters, "notExecuted");
                 var f = Count(counters, "failed") + Count(counters, "error") + Count(counters, "timeout") + Count(counters, "aborted");
                 // Every test is counted once: passed, failed or skipped can't add up to more than the total
                 if (p + f + s > t) consistent = false;
@@ -551,10 +555,15 @@ public partial class BuildChecker : IBuildChecker
         }
         // A listed failure that the counters don't count is a report that contradicts itself
         if (failures.Count > failed) consistent = false;
-        return new TestCounts(total, passed, failed, skipped, failures, consistent);
+        // No real run has more tests than an int holds: a total that big is a forged report
+        if (total > int.MaxValue) consistent = false;
+        return new TestCounts(Clamp(total), Clamp(passed), Clamp(failed), Clamp(skipped), failures, consistent);
     }
 
-    private static int Count(XElement counters, string name) =>
+    private static int Clamp(long value) => (int)Math.Min(value, int.MaxValue);
+
+    /// <summary>A counter's value; missing, negative or not a number (too big included) counts as 0.</summary>
+    private static long Count(XElement counters, string name) =>
         int.TryParse((string?)counters.Attribute(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? Math.Max(n, 0) : 0;
 
     /// <summary>
@@ -563,28 +572,38 @@ public partial class BuildChecker : IBuildChecker
     /// </summary>
     public static double? ParseCoverage(string folder)
     {
-        // One entry per source file, holding its line numbers: memory grows with lines, not with path length
-        var files = new Dictionary<string, Dictionary<int, bool>>(StringComparer.Ordinal);
+        // A file is (source root, filename as the report wrote it): each root is kept once, never joined to
+        // every filename, so memory is bounded by the reports' own text plus the line and file limits
+        var roots = new Dictionary<string, int>(StringComparer.Ordinal);
+        var files = new Dictionary<(int Root, string File), Dictionary<int, bool>>();
         var tracked = 0;
         foreach (var doc in LoadReports(folder, "coverage.cobertura.xml"))
         {
-            var source = doc.Descendants("source").FirstOrDefault()?.Value.Trim() ?? string.Empty;
+            var source = (doc.Descendants("source").FirstOrDefault()?.Value.Trim() ?? string.Empty).TrimEnd('/', '\\');
+            if (!roots.TryGetValue(source, out var root)) roots[source] = root = roots.Count;
             foreach (var cls in doc.Descendants("class"))
             {
                 var file = (string?)cls.Attribute("filename") ?? string.Empty;
-                var key = Path.IsPathRooted(file) ? file : $"{source.TrimEnd('/', '\\')}/{file}";
-                if (!files.TryGetValue(key, out var lines)) files[key] = lines = new Dictionary<int, bool>();
+                // An absolute filename doesn't depend on the source root
+                var key = (Path.IsPathRooted(file) ? -1 : root, file);
+                files.TryGetValue(key, out var lines);
                 foreach (var line in cls.Elements("lines").Elements("line"))
                 {
                     if (!int.TryParse((string?)line.Attribute("number"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)) continue;
                     var hit = long.TryParse((string?)line.Attribute("hits"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var hits) && hits > 0;
-                    if (lines.TryGetValue(number, out var covered))
+                    if (lines is not null && lines.TryGetValue(number, out var covered))
                     {
                         lines[number] = covered || hit;
                         continue;
                     }
-                    // Far more lines than any generated project has: give up rather than grow without bound
+                    // Far more lines or files than any generated project has: give up rather than grow without bound
                     if (++tracked > MaxCoverageLines) return null;
+                    if (lines is null)
+                    {
+                        // Only a file with a measured line is kept
+                        if (files.Count >= MaxCoverageFiles) return null;
+                        files[key] = lines = new Dictionary<int, bool>();
+                    }
                     lines[number] = hit;
                 }
             }

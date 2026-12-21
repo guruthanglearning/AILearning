@@ -757,6 +757,54 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public void ParseCoverage_StopsAtTheFileLimit_AndSkipsFilesWithoutLines()
+    {
+        // A long shared source root and many classes: only classes with lines count as files
+        var folder = Path.Combine(_work, "manyfiles");
+        Directory.CreateDirectory(folder);
+        var root = new string('r', 4096);
+        var empty = string.Concat(Enumerable.Range(0, 5000).Select(i => $"<class filename=\"E{i}.cs\"><lines/></class>"));
+        var measured = string.Concat(Enumerable.Range(0, BuildChecker.MaxCoverageFiles + 1).Select(i => $"<class filename=\"F{i}.cs\"><lines><line number=\"1\" hits=\"1\"/></lines></class>"));
+        var path = Path.Combine(folder, "coverage.cobertura.xml");
+        File.WriteAllText(path, $"<coverage><sources><source>/{root}/</source></sources><packages><package><classes>{empty}{measured}</classes></package></packages></coverage>");
+        new FileInfo(path).Length.Should().BeLessThan(BuildChecker.MaxReportBytes);
+
+        BuildChecker.ParseCoverage(folder).Should().BeNull();
+
+        File.WriteAllText(path, $"<coverage><sources><source>/{root}/</source></sources><packages><package><classes>{empty}<class filename=\"A.cs\"><lines><line number=\"1\" hits=\"1\"/><line number=\"2\" hits=\"0\"/></lines></class></classes></package></packages></coverage>");
+        BuildChecker.ParseCoverage(folder).Should().Be(50.0);
+    }
+
+    [Fact]
+    public void ParseTestResults_CountersThatWouldOverflow_AreInconsistent()
+    {
+        var folder = Path.Combine(_work, "overflow");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters total=\"1\" passed=\"2147483647\" notExecuted=\"1\" failed=\"0\"/></ResultSummary></TestRun>");
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
+    }
+
+    [Fact]
+    public void ParseTestResults_TotalsBeyondAnInt_AreInconsistent()
+    {
+        var folder = Path.Combine(_work, "huge");
+        for (var i = 0; i < 2; i++)
+        {
+            var dir = Path.Combine(folder, $"p{i}");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "r.trx"),
+                "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters total=\"2147483647\" passed=\"2147483647\" notExecuted=\"0\" failed=\"0\"/></ResultSummary></TestRun>");
+        }
+
+        var counts = BuildChecker.ParseTestResults(folder);
+
+        counts.Consistent.Should().BeFalse();
+        counts.Total.Should().Be(int.MaxValue);
+    }
+
+    [Fact]
     public void ParseCoverage_RefusesDtds()
     {
         var folder = Path.Combine(_work, "dtd");

@@ -288,7 +288,10 @@ public partial class BuildChecker : IBuildChecker
         {
             return "not XML";
         }
-        if (xml.Contains("$([", StringComparison.Ordinal) || xml.Contains("@(", StringComparison.Ordinal) || xml.Contains("%(", StringComparison.Ordinal))
+        // Checked on the decoded values, so an entity such as &#36;([ can't hide one
+        var values = doc.Descendants().SelectMany(e => e.Attributes().Select(a => a.Value)
+            .Concat(e.Nodes().OfType<XText>().Select(t => t.Value)));
+        if (values.Any(v => v.Contains("$([", StringComparison.Ordinal) || v.Contains("@(", StringComparison.Ordinal) || v.Contains("%(", StringComparison.Ordinal)))
             return "a property function or item transform";
         var project = doc.Root!;
         if (project.Name != MsBuild + "Project" || project.Attributes().Any(a => !a.IsNamespaceDeclaration && a.Name != "ToolsVersion"))
@@ -305,8 +308,13 @@ public partial class BuildChecker : IBuildChecker
                     "PropertyGroup" when !NuGetProperties.Contains(name) && !PackagePathProperty().IsMatch(name) => $"the property {name}",
                     "PropertyGroup" when item.Attributes().Any(a => a.Name != "Condition") => $"an attribute on {name}",
                     "PropertyGroup" when name == "ProjectAssetsFile" && item.Value != "$(MSBuildThisFileDirectory)project.assets.json" => "a moved assets file",
+                    // The imports below are trusted because $(NuGetPackageRoot) is the check's own package folder
+                    "PropertyGroup" when name is "NuGetPackageRoot" or "NuGetPackageFolders" && item.Value != ContainerPackageFolder => $"{name} set to {item.Value}",
+                    "PropertyGroup" when PackagePathProperty().IsMatch(name) && !IsInPackageFolder(item.Value) => $"{name} set to {item.Value}",
+                    "PropertyGroup" when name != "ProjectAssetsFile" && item.Value.Contains("$(", StringComparison.Ordinal) => $"{name} built from other properties",
                     "PropertyGroup" => null,
                     "ItemGroup" when name != "SourceRoot" || item.Attributes().Any(a => a.Name != "Include" && a.Name != "Condition") => $"the item {name}",
+                    "ItemGroup" when (string?)item.Attribute("Include") != ContainerPackageFolder => $"a SourceRoot of {(string?)item.Attribute("Include")}",
                     "ItemGroup" => null,
                     "ImportGroup" when name != "Import" || item.Attributes().Any(a => a.Name != "Project" && a.Name != "Condition") => $"<{name}> in an ImportGroup",
                     "ImportGroup" when !IsPackageImport((string?)item.Attribute("Project")) => $"an import of {(string?)item.Attribute("Project")}",
@@ -317,6 +325,48 @@ public partial class BuildChecker : IBuildChecker
             }
         }
         return null;
+    }
+
+    /// <summary>Where a rooted path in <c>project.assets.json</c> may point: the project, NuGet's folders and the SDK.</summary>
+    public static readonly string[] AssetsRoots = ["/src/", "/root/.nuget/", "/usr/share/dotnet/"];
+
+    /// <summary>The first path in <paramref name="element"/> (keys and string values) that leaves where it should.</summary>
+    private static string? AssetsPathProblem(JsonElement element, string? key)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (var property in element.EnumerateObject())
+                {
+                    if (!IsAllowedAssetsPath(property.Name, null)) return $"the path {property.Name}";
+                    var problem = AssetsPathProblem(property.Value, property.Name);
+                    if (problem is not null) return problem;
+                }
+                return null;
+            case JsonValueKind.Array:
+                foreach (var item in element.EnumerateArray())
+                {
+                    var problem = AssetsPathProblem(item, key);
+                    if (problem is not null) return problem;
+                }
+                return null;
+            case JsonValueKind.String:
+                var value = element.GetString()!;
+                return IsAllowedAssetsPath(value, key) ? null : $"the path {value}";
+            default:
+                return null;
+        }
+    }
+
+    private static bool IsAllowedAssetsPath(string text, string? key)
+    {
+        // Hashes are base64 and may hold '/'; project reference paths were checked against the project already
+        if (key == "sha512") return true;
+        if (key is "path" or "msbuildProject" && !text.StartsWith('/')) return !text.Contains(':');
+        if (!text.Contains('/') && !text.Contains('\\')) return !(text.Length >= 2 && text[1] == ':' && char.IsLetter(text[0]));
+        if (text.StartsWith("https://", StringComparison.Ordinal) || text.StartsWith("http://", StringComparison.Ordinal)) return true;
+        if (text.Contains(':') || text.Split('/', '\\').Any(segment => segment == "..")) return false;
+        return !text.StartsWith('/') || AssetsRoots.Any(root => text.StartsWith(root, StringComparison.Ordinal));
     }
 
     /// <summary>A referenced .csproj, relative to the referencing project's folder, that stays inside the project.</summary>
@@ -335,6 +385,10 @@ public partial class BuildChecker : IBuildChecker
         return true;
     }
 
+    private static bool IsInPackageFolder(string path) =>
+        path.StartsWith(ContainerPackageFolder, StringComparison.Ordinal) && path.Length > ContainerPackageFolder.Length
+        && !path.Contains("$(", StringComparison.Ordinal) && IsPlainRelative(path[ContainerPackageFolder.Length..]);
+
     private static bool IsPackageImport(string? path)
     {
         const string root = "$(NuGetPackageRoot)";
@@ -350,9 +404,12 @@ public partial class BuildChecker : IBuildChecker
 
     /// <summary>
     /// Why a <c>project.assets.json</c> isn't what NuGet writes for this check, or null when it is: JSON whose only
-    /// package folder is the container's own (<see cref="ContainerPackageFolder"/>), whose package library paths are
-    /// relative paths inside it, and whose project libraries (project references) are <c>.csproj</c> files inside
-    /// the project, resolved from <paramref name="projectDir"/> (the referencing project's folder, relative).
+    /// package folder (and restore packagesPath) is the container's own (<see cref="ContainerPackageFolder"/>);
+    /// whose every library has a path, a relative one inside the package folder, or for a project library (a
+    /// project reference) a <c>.csproj</c> inside the project, resolved from <paramref name="projectDir"/> (the
+    /// referencing project's folder, relative); and in which every other path, key or value, in any section but
+    /// <c>logs</c> (messages, not read by the build) is relative without <c>..</c>, an http(s) package source, or
+    /// rooted under one of <see cref="AssetsRoots"/>.
     /// </summary>
     public static string? AssetsProblem(string json, string projectDir)
     {
@@ -364,16 +421,30 @@ public partial class BuildChecker : IBuildChecker
             if (!rootElement.TryGetProperty("packageFolders", out var folders) || folders.ValueKind != JsonValueKind.Object
                 || folders.EnumerateObject().Select(f => f.Name).ToList() is not [ContainerPackageFolder])
                 return $"a package folder other than {ContainerPackageFolder}";
+            if (rootElement.TryGetProperty("project", out var project) && project.ValueKind == JsonValueKind.Object
+                && project.TryGetProperty("restore", out var restore) && restore.ValueKind == JsonValueKind.Object
+                && restore.TryGetProperty("packagesPath", out var packagesPath)
+                && (packagesPath.ValueKind != JsonValueKind.String || packagesPath.GetString() != ContainerPackageFolder))
+                return "a packagesPath other than the package folder";
             if (rootElement.TryGetProperty("libraries", out var libraries) && libraries.ValueKind == JsonValueKind.Object)
                 foreach (var library in libraries.EnumerateObject())
                 {
-                    if (library.Value.ValueKind != JsonValueKind.Object || !library.Value.TryGetProperty("path", out var path)) continue;
-                    if (path.ValueKind != JsonValueKind.String) return $"the library path of {library.Name}";
+                    if (library.Value.ValueKind != JsonValueKind.Object || !library.Value.TryGetProperty("path", out var path)
+                        || path.ValueKind != JsonValueKind.String)
+                        return $"no library path for {library.Name}";
                     var isProject = library.Value.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
                                     && type.GetString() == "project";
                     if (isProject ? !IsProjectInside(projectDir, path.GetString()!) : !IsPlainRelative(path.GetString()!))
                         return $"the library path of {library.Name}";
+                    if (isProject && library.Value.TryGetProperty("msbuildProject", out var msbuild)
+                        && (msbuild.ValueKind != JsonValueKind.String || !IsProjectInside(projectDir, msbuild.GetString()!)))
+                        return $"the project path of {library.Name}";
                 }
+            foreach (var section in rootElement.EnumerateObject().Where(p => p.Name != "logs"))
+            {
+                var problem = AssetsPathProblem(section.Value, null);
+                if (problem is not null) return $"{problem} in {section.Name}";
+            }
             return null;
         }
         catch (JsonException)
@@ -901,6 +972,14 @@ public partial class BuildChecker : IBuildChecker
         };
         var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxReportBytes };
 
+        var skipInFolders = pattern != "*.trx";
+        // Files deeper than the search reaches can't be seen: any folder that deep means a report may be missed
+        if (FolderBeyondDepth(folder, options.MaxRecursionDepth))
+        {
+            yield return null;
+            yield break;
+        }
+
         var count = 0;
         using var files = Directory.EnumerateFiles(folder, pattern, options).GetEnumerator();
         while (true)
@@ -920,7 +999,8 @@ public partial class BuildChecker : IBuildChecker
                 yield return null;
                 yield break;
             }
-            if (Path.GetRelativePath(folder, file).Replace('\\', '/').Split('/').Contains("In")) continue;
+            // coverlet's copies in "In" folders duplicate the real reports; a TRX is never one of those copies
+            if (skipInFolders && Path.GetRelativePath(folder, file).Replace('\\', '/').Split('/').Contains("In")) continue;
             if (++count > MaxReports)
             {
                 yield return null;
@@ -960,6 +1040,38 @@ public partial class BuildChecker : IBuildChecker
     /// </summary>
     private static bool IsPlainFile(FileInfo info) =>
         info.Exists && !info.Attributes.HasFlag(FileAttributes.ReparsePoint) && info.LinkTarget is null && info.Length > 0;
+
+    /// <summary>
+    /// Whether <paramref name="folder"/> has a sub-folder more than <paramref name="depth"/> levels down, where a
+    /// search limited to that depth finds no files (or the folder tree is too big or can't be listed to tell).
+    /// </summary>
+    private static bool FolderBeyondDepth(string folder, int depth)
+    {
+        try
+        {
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                MaxRecursionDepth = depth + 1,
+                AttributesToSkip = FileAttributes.ReparsePoint,
+                IgnoreInaccessible = false
+            };
+            var seen = 0;
+            foreach (var dir in Directory.EnumerateDirectories(folder, "*", options))
+            {
+                if (++seen > MaxReportFolders) return true;
+                if (Path.GetRelativePath(folder, dir).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length > depth) return true;
+            }
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>Folders under the reports folder that are looked through; beyond it reports may be missed.</summary>
+    public const int MaxReportFolders = 10_000;
 
     private static bool IsLink(string path)
     {

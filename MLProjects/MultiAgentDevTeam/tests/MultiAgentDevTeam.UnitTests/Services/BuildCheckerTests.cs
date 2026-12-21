@@ -1045,7 +1045,17 @@ public class BuildCheckerTests : IDisposable
         </Project>
         """;
 
-    private const string RealAssets = """{"version":3,"libraries":{"xunit.core/2.9.3":{"type":"package","path":"xunit.core/2.9.3"}},"packageFolders":{"/root/.nuget/packages/":{}}}""";
+    // The shape of a real restore's assets file: paths in every section, a hash that starts with '/'
+    private const string RealAssets = """
+        {"version":3,
+         "targets":{"net10.0":{"xunit.core/2.9.3":{"type":"package","build":{"build/xunit.core.props":{},"build/xunit.core.targets":{}}}}},
+         "libraries":{"xunit.core/2.9.3":{"sha512":"/Kq28fCE7MjOV42YLVRAJzRF0WmEqsmflm0cfpMjGtzQ2lR5mYVj1/i0Y8uDA==","type":"package","path":"xunit.core/2.9.3","files":["build/xunit.core.props"]}},
+         "packageFolders":{"/root/.nuget/packages/":{}},
+         "project":{"restore":{"projectPath":"/src/tests/G.Tests/G.Tests.csproj","outputPath":"/src/tests/G.Tests/obj/","packagesPath":"/root/.nuget/packages/",
+           "configFilePaths":["/root/.nuget/NuGet/NuGet.Config"],"sources":{"https://api.nuget.org/v3/index.json":{}}},
+           "frameworks":{"net10.0":{"runtimeIdentifierGraphPath":"/usr/share/dotnet/sdk/10.0.405/PortableRuntimeIdentifierGraph.json"}}},
+         "logs":[{"code":"NU1903","message":"see C:\\x and ../../y"}]}
+        """;
 
     [Fact]
     public void NuGetImportProblem_AcceptsWhatNuGetWrites()
@@ -1061,6 +1071,11 @@ public class BuildCheckerTests : IDisposable
     [InlineData("<SourceRoot Include=\"/root/.nuget/packages/\" />", "<Compile Include=\"/tmp/x.cs\" />", "item")]
     [InlineData("</ImportGroup>", "</ImportGroup><Target Name=\"X\" />", "Target")]
     [InlineData("$(MSBuildThisFileDirectory)project.assets.json", "/tmp/assets.json", "moved assets")]
+    [InlineData(">/root/.nuget/packages/</NuGetPackageRoot>", ">/src/</NuGetPackageRoot>", "package root moved")]
+    [InlineData(">/root/.nuget/packages/xunit.analyzers/1.18.0</Pkgxunit_analyzers>", ">/src/evil</Pkgxunit_analyzers>", "package path outside")]
+    [InlineData("<SourceRoot Include=\"/root/.nuget/packages/\" />", "<SourceRoot Include=\"/src/\" />", "source root")]
+    [InlineData(">True</RestoreSuccess>", ">&#36;([System.IO.File]::ReadAllText('/x'))</RestoreSuccess>", "encoded property function")]
+    [InlineData(">True</RestoreSuccess>", ">$(SomethingElse)</RestoreSuccess>", "built from other properties")]
     public void NuGetImportProblem_RejectsAnythingElse(string from, string to, string what)
     {
         var tampered = RealProps.Replace(from, to);
@@ -1075,6 +1090,11 @@ public class BuildCheckerTests : IDisposable
     [InlineData("""{"libraries":{"x/1":{"path":"../../src"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"libraries":{"x/1":{"path":"/src/x"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("not json")]
+    [InlineData("""{"libraries":{"x/1":{"type":"package"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"project":{"restore":{"packagesPath":"/src/"}}}""")]
+    [InlineData("""{"targets":{"net10.0":{"x/1":{"build":{"../../../src/evil.targets":{}}}}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"project":{"frameworks":{"net10.0":{"runtimeIdentifierGraphPath":"/tmp/graph.json"}}}}""")]
+    [InlineData("""{"targets":{"net10.0":{"x/1":{"compile":{"C:\\evil.dll":{}}}}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../../../etc/G.csproj"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../src/G/evil.props"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     public void AssetsProblem_RejectsOtherPackageFoldersAndPaths(string json)
@@ -1180,6 +1200,30 @@ public class BuildCheckerTests : IDisposable
         tested.Should().Contain("Console.WriteLine", "the test phase builds the agents' code, not the restore copy");
         result.Status.Should().Be(BuildCheckStatus.Passed);
         result.TestsTotal.Should().Be(1, "a report planted by restore never reaches out/");
+    }
+
+    [Fact]
+    public void ParseTestResults_AReportDeeperThanTheSearch_IsInconsistent()
+    {
+        var folder = Path.Combine(_work, "deep");
+        WriteTrx(folder, 1, 1, 0, [], file: "ok.trx");
+        WriteTrx(Path.Combine(folder, "a", "b", "c", "d", "e", "f", "g", "h"), 1, 0, 1, [("T.Deep", "boom")]);
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse("a folder deeper than the search may hold a failing report");
+    }
+
+    [Fact]
+    public void ParseTestResults_ReadsATrxInAnInFolder()
+    {
+        // Only coverlet's coverage copies live in "In" folders; a TRX there is still a report
+        var folder = Path.Combine(_work, "infolder");
+        WriteTrx(folder, 1, 1, 0, [], file: "ok.trx");
+        WriteTrx(Path.Combine(folder, "run", "In"), 1, 0, 1, [("T.Hidden", "boom")]);
+
+        var counts = BuildChecker.ParseTestResults(folder);
+
+        counts.Failed.Should().Be(1);
+        counts.FailedTests.Should().ContainSingle(t => t.Name == "T.Hidden");
     }
 
     [Fact]

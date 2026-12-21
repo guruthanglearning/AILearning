@@ -1,0 +1,68 @@
+using FluentAssertions;
+using MultiAgentDevTeam.Orchestrator.Services;
+using Xunit;
+
+namespace MultiAgentDevTeam.UnitTests.Services;
+
+/// <summary>Starts real, harmless processes (dotnet, and a sleep) to check output, exit codes and timeouts.</summary>
+public class ProcessRunnerTests
+{
+    private readonly ProcessRunner _runner = new();
+
+    [Fact]
+    public async Task CapturesOutputAndExitCode()
+    {
+        var result = await _runner.RunAsync("dotnet", ["--version"], TimeSpan.FromSeconds(60));
+
+        result.Succeeded.Should().BeTrue();
+        result.ExitCode.Should().Be(0);
+        result.Output.Should().MatchRegex(@"\d+\.\d+");
+    }
+
+    [Fact]
+    public async Task NonZeroExit_IsNotSuccess()
+    {
+        var result = await _runner.RunAsync("dotnet", ["no-such-command-xyz"], TimeSpan.FromSeconds(60));
+
+        result.Succeeded.Should().BeFalse();
+        result.ExitCode.Should().NotBe(0);
+        result.TimedOut.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task MissingProgram_IsStartFailed()
+    {
+        var result = await _runner.RunAsync("definitely-not-a-real-program-xyz", [], TimeSpan.FromSeconds(5));
+
+        result.StartFailed.Should().BeTrue();
+        result.Succeeded.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task SlowProcess_IsKilledAtTheTimeout()
+    {
+        var (file, args) = OperatingSystem.IsWindows()
+            ? ("powershell", new[] { "-NoProfile", "-Command", "Start-Sleep -Seconds 30" })
+            : ("sleep", new[] { "30" });
+
+        var started = DateTime.UtcNow;
+        var result = await _runner.RunAsync(file, args, TimeSpan.FromSeconds(1));
+
+        result.TimedOut.Should().BeTrue();
+        result.Succeeded.Should().BeFalse();
+        (DateTime.UtcNow - started).Should().BeLessThan(TimeSpan.FromSeconds(20));
+    }
+
+    [Fact]
+    public async Task CallerCancellation_Throws()
+    {
+        var (file, args) = OperatingSystem.IsWindows()
+            ? ("powershell", new[] { "-NoProfile", "-Command", "Start-Sleep -Seconds 30" })
+            : ("sleep", new[] { "30" });
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+
+        var act = () => _runner.RunAsync(file, args, TimeSpan.FromSeconds(60), cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+    }
+}

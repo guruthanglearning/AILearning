@@ -30,6 +30,7 @@ public class OrchestratorService : IOrchestratorService
     private readonly AgentConfiguration _config;
     private readonly ISessionRepository _sessions;
     private readonly IProjectWriter? _projectWriter;
+    private readonly IBuildChecker? _buildChecker;
     private readonly ILogger<OrchestratorService> _logger;
 
     public OrchestratorService(
@@ -37,7 +38,8 @@ public class OrchestratorService : IOrchestratorService
         IOptions<AgentConfiguration> config,
         ISessionRepository sessions,
         ILogger<OrchestratorService> logger,
-        IProjectWriter? projectWriter = null)
+        IProjectWriter? projectWriter = null,
+        IBuildChecker? buildChecker = null)
     {
         var agentList = agents.ToList();
         _pmAgent        = GetAgent(agentList, ArtifactType.Requirements);
@@ -53,6 +55,7 @@ public class OrchestratorService : IOrchestratorService
         _config         = config.Value;
         _sessions       = sessions;
         _projectWriter  = projectWriter;
+        _buildChecker   = buildChecker;
         _logger         = logger;
     }
 
@@ -237,6 +240,12 @@ public class OrchestratorService : IOrchestratorService
                 await Task.WhenAll(parallelTasks);
             }
 
+            // ── Phase 4b: Build & test in a container ─────────────────────────
+            // Real compiler and test output, fed back for fixing before DevOps and Docs describe the code
+            BuildCheckResult? build = null;
+            if (_buildChecker is not null && !ShouldSkip(request, "build") && store.Has(ArtifactType.SourceCode))
+                build = await RunBuildCheckAsync(request, store, usage, log, progress, ct);
+
             // ── Phase 5: DevOps ────────────────────────────────────────────────
             if (!ShouldSkip(request, "devops"))
             {
@@ -296,6 +305,8 @@ public class OrchestratorService : IOrchestratorService
                 if (claims.Count > 0)
                     context["CoverageClaims"] = string.Join("\n",
                         claims.Select(c => $"- {c.AgentName} / {c.RequirementId}: {c.Evidence}"));
+                if (build is not null)
+                    context["BuildCheck"] = store.GetContent(ArtifactType.BuildReport);
                 if (output is { Written: true })
                     context["ProjectOutput"] = $"The orchestrator wrote these files to {output.Folder}:\n" +
                         string.Join("\n", output.Files.Select(f => $"- {f}"));
@@ -319,6 +330,7 @@ public class OrchestratorService : IOrchestratorService
                     requirements,
                     (verification ?? []).Where(v => v.Status == RequirementStatus.Passed).Select(v => v.Id).ToList(),
                     output.RequestedFolder, output.Folder!, output.Files.Count);
+            requirements = RequirementTracking.ApplyBuildCheck(requirements, build);
             await ReportRequirementsAsync(requirements, log, progress, ct);
 
             // Last, so the Verifier's report is saved with the other artifacts
@@ -343,7 +355,8 @@ public class OrchestratorService : IOrchestratorService
                 AgentLog = log,
                 TotalDuration = stopwatch.Elapsed,
                 Usage = usage,
-                Requirements = requirements
+                Requirements = requirements,
+                BuildCheck = build
             };
         }
         catch (Exception ex)
@@ -437,6 +450,85 @@ public class OrchestratorService : IOrchestratorService
         }
     }
 
+    /// <summary>
+    /// Builds and tests the project; on failure sends the real errors to the Developer (and to QA when
+    /// tests are involved) and checks again, up to the fix budget. Saves the outcome as the Build Report.
+    /// </summary>
+    private async Task<BuildCheckResult> RunBuildCheckAsync(
+        OrchestratorRequest request, ArtifactStore store, List<TokenUsage> usage,
+        List<string> log, ChannelWriter<string> progress, CancellationToken ct)
+    {
+        var maxFixes = Math.Max(0, request.MaxBuildFixAttempts ?? _config.BuildCheck.MaxFixAttempts);
+        var history = new List<string>();
+        BuildCheckResult result;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            result = await _buildChecker!.CheckAsync(request.Requirement, store.SessionId, attempt,
+                store.All.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Content),
+                message => Report(log, progress, message, ct), ct);
+            var summary = result.Summary();
+            history.Add(summary);
+            await Report(log, progress, summary, ct);
+
+            if (result.Status is BuildCheckStatus.Skipped or BuildCheckStatus.Passed) break;
+            if (attempt > maxFixes || ShouldSkip(request, "developer"))
+            {
+                await Report(log, progress, maxFixes == 0
+                    ? "⚠️ Build check failed and fixing is turned off — continuing with this version"
+                    : $"⚠️ Still failing after {maxFixes} fix round(s) — continuing with the last version", ct);
+                break;
+            }
+
+            var feedback = result.ToFeedback();
+            await Report(log, progress, $"🔧 Fix round {attempt}: sending the build results back to the developer", ct);
+            await RunAgent(usage, _developerAgent, store, log, progress,
+                new AgentRequest
+                {
+                    Task = "The code you wrote was compiled and its tests were run for real, and it failed. Fix the causes " +
+                           "in the source code. Output the complete implementation again, every file and not only the changed " +
+                           "ones, with your Requirement Coverage section. If a failing test is itself wrong, don't bend the " +
+                           "code to it: the QA engineer fixes the tests.",
+                    Context = BuildContext(store, ArtifactType.Requirements, ArtifactType.Architecture,
+                        ArtifactType.SourceCode, ArtifactType.TestResults),
+                    PreviousFeedback = feedback
+                }, ct);
+
+            if (!ShouldSkip(request, "qa") && store.Has(ArtifactType.TestResults) && InvolvesTests(result, store))
+                await RunAgent(usage, _qaAgent, store, log, progress,
+                    new AgentRequest
+                    {
+                        Task = "Your tests were compiled and run against the code, and the run failed; the developer has just " +
+                               "revised the code. Update the tests so they compile and are correct for the current code. Output " +
+                               "every test file again, including the test project file, with your Requirement Coverage section. " +
+                               "Keep a test that exposes a real bug in the code; never weaken an assertion just to make it pass.",
+                        Context = BuildContext(store, ArtifactType.Requirements, ArtifactType.SourceCode, ArtifactType.TestResults),
+                        PreviousFeedback = feedback
+                    }, ct);
+        }
+
+        store.Set(new Artifact
+        {
+            Type = ArtifactType.BuildReport,
+            Content = result.ToMarkdown(history),
+            Author = "Build Check",
+            Status = result.Status is BuildCheckStatus.BuildFailed or BuildCheckStatus.TestsFailed
+                ? ArtifactStatus.Rejected : ArtifactStatus.Approved
+        });
+        return result;
+    }
+
+    /// <summary>Tests failed, or a compile error is in one of QA's files.</summary>
+    private static bool InvolvesTests(BuildCheckResult result, ArtifactStore store)
+    {
+        if (result.Status == BuildCheckStatus.TestsFailed) return true;
+        var testFiles = ProjectWriter.ParseFiles(store.GetContent(ArtifactType.TestResults))
+            .Select(f => ProjectWriter.RelativePath(f.Path, null))
+            .OfType<string>()
+            .ToList();
+        return result.Errors.Any(e => testFiles.Any(f => e.StartsWith(f, StringComparison.OrdinalIgnoreCase)));
+    }
+
     private async Task PersistSessionAsync(ArtifactStore store, OrchestratorResponse response)
     {
         try
@@ -454,7 +546,8 @@ public class OrchestratorService : IOrchestratorService
                 ErrorMessage = response.ErrorMessage,
                 Usage = response.Usage,
                 EstimatedCostUsd = response.EstimatedCostUsd,
-                Requirements = response.Requirements
+                Requirements = response.Requirements,
+                BuildCheck = response.BuildCheck
             };
 
             await _sessions.SaveAsync(record);

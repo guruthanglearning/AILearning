@@ -12,7 +12,7 @@
 
 ## 🎯 Opening Statement (30 seconds)
 
-*"I built a multi-agent AI system in C# .NET 10 that automates the software development lifecycle. You submit a plain-English requirement over HTTP, and 9 specialised Claude-backed agents — Product Manager, Architect, Developer, Reviewer, QA, Security, DevOps, Technical Writer, and an Acceptance Verifier — run in sequence, with a Developer-Reviewer feedback loop that can send code back for revision up to 3 times, QA/Security running in parallel once code is approved, and a final check that every requirement in the request was actually met. Progress streams to a Blazor UI in real time over Server-Sent Events, every run is persisted so you can browse session history, and the whole thing deploys to Docker or Kubernetes."*
+*"I built a multi-agent AI system in C# .NET 10 that automates the software development lifecycle. You submit a plain-English requirement over HTTP, and 9 specialised Claude-backed agents — Product Manager, Architect, Developer, Reviewer, QA, Security, DevOps, Technical Writer, and an Acceptance Verifier — run in sequence, with a Developer-Reviewer feedback loop that can send code back for revision up to 3 times, QA/Security running in parallel once code is approved, a build check that compiles the generated project and runs its tests in a Docker sandbox and sends real failures back for fixing, and a final check that every requirement in the request was actually met. Progress streams to a Blazor UI in real time over Server-Sent Events, every run is persisted so you can browse session history, and the whole thing deploys to Docker or Kubernetes."*
 
 ---
 
@@ -41,6 +41,8 @@ Every agent is stateless and only ever sees what the Orchestrator hands it in an
 | **DevOps Engineer** | 5 | Deployment config | Dockerfile, docker-compose, K8s manifests, CI/CD |
 | **Technical Writer** | 6 | Documentation | README, API reference, architecture doc |
 | **Acceptance Verifier** | 7 | Verification report | Marks every requirement passed / failed / manual against the original request; catches instructions the PM dropped |
+
+Between QA/Security and DevOps sits the **build check**, which isn't an agent: the orchestrator stages the generated files, runs `dotnet restore` in a .NET SDK container, then `dotnet build` and `dotnet test` with coverage in a second container with no network. Compiler errors and failing tests go back to the Developer (and QA when tests are involved) for up to 2 fix rounds, and the results reach the Verifier. If the project doesn't build, every code and test requirement is failed, whatever the Verifier says.
 
 The PM also emits a machine-readable requirement checklist, and Developer, QA and DevOps must say which requirement ids their output covers. The orchestrator sends unclaimed `code` requirements back to the Developer before paying for a review, so a run can no longer report "completed" while silently skipping a requested step.
 
@@ -133,7 +135,7 @@ Unlike a tool-schema approach, agents here communicate structure through **promp
 │  GET  /health              – liveness/readiness                   │
 │                                                                  │
 │  OrchestratorService: PM → Architect → [Developer ⇄ Reviewer]   │
-│               → [QA ‖ Security] → DevOps → Docs → Verifier       │
+│     → [QA ‖ Security] → Build check → DevOps → Docs → Verifier   │
 │  ArtifactStore (in-memory, per-run) · FileSessionRepository     │
 │  (JSON files under sessions/, survives restarts)                 │
 └────────────────────────────────┬─────────────────────────────────┘
@@ -205,6 +207,10 @@ Unlike a tool-schema approach, agents here communicate structure through **promp
 **Problem**: A Reviewer that never approves would loop forever.
 **Solution**: `MaxReviewLoops` (default 3, configurable per-request or via `AgentConfiguration`) hard-caps the Developer↔Reviewer cycle. On the final attempt, if still rejected, the Orchestrator logs a warning and proceeds with the last generated version instead of failing the whole pipeline — a deliberate choice that a "good enough, flagged" result beats no result at all for a prototyping tool.
 
+### Challenge 1b: Proving the Code Works, Not Just That It Reads Well
+**Problem**: Every verdict came from a model reading the code. Nothing compiled it, so a run could report "all requirements met" for a project that doesn't build.
+**Solution**: a build check after QA. The orchestrator writes the files to a work folder and runs two throwaway containers through the Docker CLI: restore with network, then build and test with `--network none`, `--cap-drop ALL`, memory/CPU/process limits and a timeout. The containers write exit codes, TRX and Cobertura files into the folder, so the parsing is plain file reading. Real errors become feedback for the Developer, exactly like a review rejection. In Kubernetes the pod mounts Docker Desktop's socket, and a work folder on a shared Windows drive is the one path both the pod and the Docker daemon can see. The tests use a fake process runner, plus three opt-in tests against real Docker.
+
 ### Challenge 2: Streaming Progress from a Multi-Minute Pipeline
 **Problem**: A full 8-agent run can take minutes; a blocking HTTP call with no feedback is a bad UX, but the pipeline logic shouldn't be duplicated for a streaming vs. non-streaming path.
 **Solution**: `ExecutePipelineAsync` is the single source of truth and always writes progress messages to a `Channel<string>`. `RunAsync` (blocking) just drains that channel without exposing it; `StreamAsync` (SSE) forwards each message to the caller as it arrives via `IAsyncEnumerable<string>`. One pipeline implementation, two consumption modes — no logic duplication.
@@ -251,7 +257,7 @@ Unlike a tool-schema approach, agents here communicate structure through **promp
 
 ### Q7: What's the biggest limitation of this system today?
 
-**Answer**: "Two things I'd flag honestly. First, agents can still hallucinate file paths or produce code that doesn't compile — there's no sandboxed execution step that actually builds and runs what the Developer agent produces before handing it to QA. Second, the `ArtifactStore` is in-memory per request; if the process crashes mid-pipeline, that run's in-flight state is gone (though the *completed* artifacts up to that point are still safely captured because sessions persist incrementally through `PersistSessionAsync` in a `finally` block). Both are addressable — sandboxed execution via a disposable container, and a proper checkpoint-per-phase persistence model — but they're not built yet."
+**Answer**: "Two things I'd flag honestly. First, the build check proves the code compiles and that QA's tests pass, but it never starts the app or calls its endpoints, and QA can still write weak tests; generating acceptance tests from the requirements before the code exists would close that. Second, the `ArtifactStore` is in-memory per request and the session is saved once at the end of the run, so if the process crashes mid-pipeline, that run's in-flight state is gone. A checkpoint-per-phase persistence model would fix it, but it's not built yet."
 
 ### Q8: How would you extend this to support other LLM providers, not just Claude?
 

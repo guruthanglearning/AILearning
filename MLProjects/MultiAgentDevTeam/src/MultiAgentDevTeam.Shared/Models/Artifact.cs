@@ -10,6 +10,7 @@ public enum ArtifactType
     ReviewNotes,
     TestResults,
     SecurityReport,
+    BuildReport,
     DeploymentConfig,
     Documentation,
     VerificationReport

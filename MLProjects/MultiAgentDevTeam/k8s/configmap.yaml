@@ -9,5 +9,8 @@ data:
   AgentConfiguration__MaxRetries: "4"
   # The host's drives are mounted here (see deployment.yaml), so projects land on the Windows disk
   AgentConfiguration__ProjectOutput__HostDrivesPath: "/host"
+  # Build check: generated projects are built and tested in containers on the node's Docker (see deployment.yaml)
+  AgentConfiguration__BuildCheck__Enabled: "true"
+  AgentConfiguration__BuildCheck__MaxFixAttempts: "2"
   ASPNETCORE_ENVIRONMENT: "Production"
   ASPNETCORE_URLS: "http://+:5000"

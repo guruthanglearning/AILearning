@@ -11,8 +11,15 @@ services:
       - sessions:/app/sessions   # saved sessions survive rebuilds and -Down
       # Docker Desktop exposes each Windows drive here (c, d, ...); generated projects are written through it
       - /run/desktop/mnt/host:/host
+      # Build check: starts the build containers on the host's Docker. Root-equivalent access to the
+      # Docker Desktop VM, acceptable for this local tool; drop it and set BuildCheck__Enabled=false to opt out
+      - /var/run/docker.sock:/var/run/docker.sock
+    # The socket is root:root 660, so appuser joins group 0 to use it
+    group_add:
+      - "0"
     environment:
       - AgentConfiguration__ProjectOutput__HostDrivesPath=/host
+      - AgentConfiguration__BuildCheck__Enabled=true
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - AgentConfiguration__MaxReviewLoops=3
       - ASPNETCORE_ENVIRONMENT=Development

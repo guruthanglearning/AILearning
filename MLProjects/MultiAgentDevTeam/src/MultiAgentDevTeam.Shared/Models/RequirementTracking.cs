@@ -262,6 +262,41 @@ public static class RequirementTracking
                 : r).ToList();
     }
 
+    /// <summary>
+    /// Real build results overrule a reading of the code: when the project doesn't compile, no code or
+    /// test requirement can have been met, and when no test ran, no test requirement can have been.
+    /// Failing tests are left to the Verifier, which can tell which requirement each test belongs to.
+    /// </summary>
+    public static List<RequirementResult> ApplyBuildCheck(IEnumerable<RequirementResult> results, BuildCheckResult? build)
+    {
+        if (build is null || !build.Ran) return results.ToList();
+
+        string? reason = null;
+        Func<RequirementResult, bool> affected = _ => false;
+        if (build.Status == BuildCheckStatus.BuildFailed)
+        {
+            reason = build.Errors.Count > 0
+                ? $"The project doesn't build ({build.Errors.Count} error(s), first: {build.Errors[0]})"
+                : $"The project doesn't build ({build.Reason ?? "see the build report"})";
+            affected = r => r.Kind is RequirementKind.Code or RequirementKind.Test;
+        }
+        else if (build.TestsTotal == 0)
+        {
+            reason = "No tests ran when the project was built and tested";
+            affected = r => r.Kind == RequirementKind.Test;
+        }
+        if (reason is null) return results.ToList();
+
+        return results.Select(r =>
+            affected(r) && r.Status is RequirementStatus.Passed or RequirementStatus.Unverified
+                ? r with
+                {
+                    Status = RequirementStatus.Failed,
+                    Evidence = JoinEvidence(reason + ".", r.Evidence is null ? null : $"(Was: {r.Evidence})")
+                }
+                : r).ToList();
+    }
+
     /// <summary>A compact JSON copy of the checklist, for agents that don't receive the full Requirements.</summary>
     public static string ToJson(IEnumerable<RequirementItem> checklist) =>
         JsonSerializer.Serialize(checklist, new JsonSerializerOptions

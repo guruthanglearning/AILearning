@@ -32,6 +32,10 @@ WORKDIR /app
 # Install curl for healthcheck, then drop to non-root user
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 
+# The docker CLI (a static binary) for the build check, which runs generated projects in sibling
+# containers through the host's Docker socket (mounted by docker-compose.yml and k8s/deployment.yaml)
+COPY --from=docker:29-cli /usr/local/bin/docker /usr/local/bin/docker
+
 # Run as non-root user for security (Debian-based image uses groupadd/useradd).
 # Fixed ids so k8s/deployment.yaml can run as this same user and write /app/sessions.
 RUN groupadd --system --gid 10001 appgroup && useradd --system --uid 10001 --gid appgroup --no-create-home appuser \

@@ -411,8 +411,10 @@ public partial class BuildChecker : IBuildChecker
         // Checked on the decoded values, so an entity such as &#36;([ can't hide one
         var values = doc.Descendants().SelectMany(e => e.Attributes().Select(a => a.Value)
             .Concat(e.Nodes().OfType<XText>().Select(t => t.Value)));
-        if (values.Any(v => v.Contains("$([", StringComparison.Ordinal) || v.Contains("@(", StringComparison.Ordinal) || v.Contains("%(", StringComparison.Ordinal)
-                            || InstancePropertyFunction.IsMatch(v)))
+        // Every $( must be a bare property reference, $(Name): anything else (a static, instance or registry
+        // function, an indexer, whitespace MSBuild would trim) is an expression, not a plain value
+        if (values.Any(v => v.Contains("@(", StringComparison.Ordinal) || v.Contains("%(", StringComparison.Ordinal)
+                            || CountOf(v, "$(") != PlainPropertyReference.Count(v)))
             return "a property function or item transform";
         var project = doc.Root!;
         if (project.Name != MsBuild + "Project" || project.Attributes().Any(a => !a.IsNamespaceDeclaration && a.Name != "ToolsVersion"))
@@ -828,8 +830,16 @@ public partial class BuildChecker : IBuildChecker
         return null;
     }
 
-    /// <summary>An instance property function or registry lookup, such as <c>$(X.Replace(...))</c> or <c>$(Registry:...)</c>.</summary>
-    private static readonly Regex InstancePropertyFunction = new(@"\$\(\s*[A-Za-z_][\w-]*\s*[.:]", RegexOptions.Compiled);
+    /// <summary>A bare property reference, <c>$(Name)</c>: no whitespace, function, indexer or registry lookup.</summary>
+    private static readonly Regex PlainPropertyReference = new(@"\$\([A-Za-z_][A-Za-z0-9_-]*\)", RegexOptions.Compiled);
+
+    private static int CountOf(string text, string value)
+    {
+        var count = 0;
+        for (var i = text.IndexOf(value, StringComparison.Ordinal); i >= 0; i = text.IndexOf(value, i + value.Length, StringComparison.Ordinal))
+            count++;
+        return count;
+    }
 
     private static readonly string[] HookSuffixes = ["Targets", "Props", "TargetsPath", "PropsPath"];
 
@@ -1326,8 +1336,9 @@ public partial class BuildChecker : IBuildChecker
         var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxReportBytes };
 
         var skipInFolders = pattern != "*.trx";
-        // Files deeper than the search reaches can't be seen: any folder that deep means a report may be missed
-        if (FolderBeyondDepth(folder, options.MaxRecursionDepth))
+        // Files deeper than the search reaches can't be seen: any folder that deep means a report may be missed.
+        // Nor are links followed, and a link may stand for a report: a real test run never makes one
+        if (FolderBeyondDepth(folder, options.MaxRecursionDepth) || HasLink(folder, options.MaxRecursionDepth))
         {
             yield return null;
             yield break;
@@ -1413,6 +1424,35 @@ public partial class BuildChecker : IBuildChecker
     /// </summary>
     private static bool IsPlainFile(FileInfo info) =>
         info.Exists && !info.Attributes.HasFlag(FileAttributes.ReparsePoint) && info.LinkTarget is null && info.Length > 0;
+
+    /// <summary>
+    /// Whether anything under <paramref name="folder"/>, file or folder, down to <paramref name="depth"/> levels,
+    /// is a link (never followed), or the tree can't be listed or is too big to tell.
+    /// </summary>
+    private static bool HasLink(string folder, int depth)
+    {
+        var seen = 0;
+        return Walk(new DirectoryInfo(folder), depth);
+
+        bool Walk(DirectoryInfo dir, int levels)
+        {
+            try
+            {
+                var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false, RecurseSubdirectories = false };
+                foreach (var entry in dir.EnumerateFileSystemInfos("*", options))
+                {
+                    if (++seen > MaxReportFolders + MaxReports * 10) return true;
+                    if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint) || entry.LinkTarget is not null) return true;
+                    if (entry is DirectoryInfo sub && levels > 0 && Walk(sub, levels - 1)) return true;
+                }
+                return false;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+    }
 
     /// <summary>
     /// Whether <paramref name="folder"/> has a sub-folder more than <paramref name="depth"/> levels down, where a

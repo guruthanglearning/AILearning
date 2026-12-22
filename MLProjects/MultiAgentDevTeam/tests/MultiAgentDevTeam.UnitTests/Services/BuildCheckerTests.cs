@@ -1206,6 +1206,25 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public void ParseTestResults_ALinkedReportOrFolder_IsInconsistent()
+    {
+        // Links are never followed, and a real run never makes one: a linked report counts as one that was lost
+        if (OperatingSystem.IsWindows()) return;
+        var target = Path.Combine(_work, "elsewhere");
+        WriteTrx(target, 1, 0, 1, [("T.Fails", "boom")], file: "failing.trx");
+        foreach (var (name, linkTo) in new[] { ("linked.trx", Path.Combine(target, "failing.trx")), ("linkeddir", target) })
+        {
+            var folder = Path.Combine(_work, "links-" + name);
+            WriteTrx(folder, 1, 1, 0, [], file: "ok.trx");
+            BuildChecker.ParseTestResults(folder).Consistent.Should().BeTrue();
+            if (name.EndsWith(".trx")) File.CreateSymbolicLink(Path.Combine(folder, name), linkTo);
+            else Directory.CreateSymbolicLink(Directory.CreateDirectory(Path.Combine(folder, "sub")).FullName + "/" + name, linkTo);
+
+            BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse(name);
+        }
+    }
+
+    [Fact]
     public void ParseTestResults_LongTestNames_AreCutLikeMessages()
     {
         var folder = Path.Combine(_work, "longname");
@@ -1545,6 +1564,9 @@ public class BuildCheckerTests : IDisposable
     [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "$(NuGetPackageRoot)../../src/evil.props\" Condition", "import")]
     [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "$(NuGetPackageRoot)%2E%2E/%2E%2E/src/evil.props\" Condition", "import")]
     [InlineData("Condition=\"Exists('$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props')\"", "Condition=\"$(NuGetPackageRoot.Contains('x'))\"", "property function")]
+    [InlineData("Condition=\"Exists('$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props')\"", "Condition=\"'$( [System.IO.File]::Exists(x))' != ''\"", "static function after whitespace")]
+    [InlineData("Condition=\"Exists('$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props')\"", "Condition=\"'$(NuGetPackageRoot[0])' != ''\"", "an indexer")]
+    [InlineData("Condition=\"Exists('$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props')\"", "Condition=\"'$( NuGetPackageRoot .Trim())' != ''\"", "instance function with whitespace")]
     [InlineData("Condition=\"Exists('$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props')\"", "Condition=\"'$(Registry:HKEY_LOCAL_MACHINE\\X)' != ''\"", "property function")]
     [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "$(NuGetPackageRoot)xunit.core/%2e%2e/%2e%2e/%2e%2e/src/evil.props\" Condition", "import")]
     [InlineData(">True</RestoreSuccess>", ">$([System.IO.File]::ReadAllText('/x'))</RestoreSuccess>", "property function")]

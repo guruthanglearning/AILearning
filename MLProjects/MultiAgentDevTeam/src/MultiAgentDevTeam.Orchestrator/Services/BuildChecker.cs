@@ -1063,7 +1063,8 @@ public partial class BuildChecker : IBuildChecker
             return new BuildCheckResult
             {
                 Status = BuildCheckStatus.TestsFailed,
-                Reason = "the test reports are inconsistent (their counts don't add up), so the run can't be trusted"
+                Reason = "the test reports are inconsistent or unreadable (counts that don't add up, or a report that's " +
+                         "malformed, oversized, linked or can't be listed), so the run can't be trusted"
             };
 
         string? reason = null;
@@ -1321,8 +1322,14 @@ public partial class BuildChecker : IBuildChecker
     /// </summary>
     private static IEnumerable<XDocument?> LoadReports(string folder, string pattern)
     {
-        // The container creates out/tests, so it could make it a link: only a real folder inside a real out/ is read
-        if (!Directory.Exists(folder) || IsLink(folder) || IsLink(Path.GetDirectoryName(Path.GetFullPath(folder))!)) yield break;
+        // The container creates out/tests, so it could make it a link: only a real folder inside a real out/ is
+        // read. Missing is no report; a link may stand for one, so it's a report that couldn't be read
+        if (IsLink(folder) || IsLink(Path.GetDirectoryName(Path.GetFullPath(folder))!))
+        {
+            yield return null;
+            yield break;
+        }
+        if (!Directory.Exists(folder)) yield break;
         long totalBytes = 0;
 
         // Not IgnoreInaccessible: a folder that can't be listed may hold a report, so it's reported as one lost
@@ -1489,7 +1496,10 @@ public partial class BuildChecker : IBuildChecker
     private static bool IsLink(string path)
     {
         var info = new DirectoryInfo(path);
-        return info.Attributes.HasFlag(FileAttributes.ReparsePoint) || info.LinkTarget is not null;
+        // A path that isn't there reports every attribute (-1), ReparsePoint included, yet a dangling link is
+        // still a link: its LinkTarget says so
+        var attributes = info.Attributes;
+        return (attributes != (FileAttributes)(-1) && attributes.HasFlag(FileAttributes.ReparsePoint)) || info.LinkTarget is not null;
     }
 
     private static string Shorten(string text)

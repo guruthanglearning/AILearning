@@ -56,12 +56,12 @@ Docker Desktop: `http://app.stockresearch.local` and `http://api.stockresearch.l
 ### Validate every page after any change
 After any frontend or backend change, check that **all pages** work, not just the one you changed, and fix failures before reporting done. A layout change once broke data loading on an unrelated page. If you add pages or checks, update the scripts too.
 
-The scripts exit 0 even when checks fail, so read the printed summary and confirm zero failures. They also don't cover every page yet: `validate_pages_deep.js` skips `/value`, and `validate_local_deep.js` skips `/value` and `/docs`, so check those pages by hand (Playwright with `channel="msedge"`).
+Both scripts cover every page and exit 1 when any check fails, so a non-zero exit means validation failed; the printed summary lists which checks.
 - Docker: `node frontend/scripts/validate_pages_deep.js` (targets `http://stockresearch.local:8080`)
 - Local dev: `node frontend/scripts/validate_local_deep.js` (targets `http://localhost:3001`)
 
 ### Deploy to Kubernetes after every merged PR
-1. From `main`, run `.\k8s\build.ps1`. It doesn't stop when a Docker build fails, so check its output and confirm both images built before going on; otherwise the clusters restart on the old images. If the PR changed anything under `k8s\`, apply it to both clusters first (`kubectl --context <ctx> apply -k k8s\`). Then roll out to **both** clusters:
+1. From `main`, run `.\k8s\build.ps1`. It exits non-zero if either Docker build fails; stop there, since the clusters would otherwise restart on the old images. If the PR changed anything under `k8s\`, apply it to both clusters first (`kubectl --context <ctx> apply -k k8s\`). Then roll out to **both** clusters:
    - Docker Desktop: `kubectl --context docker-desktop -n stockresearch rollout restart deploy/backend deploy/frontend`
    - kind: `kind load docker-image stockresearch-backend:latest stockresearch-frontend:k8s --name stockresearch`, then the same rollout restart with `--context kind-stockresearch`.
 2. Verify: `rollout status` succeeds with new pods Running; the changed API routes return correct data on each cluster's backend (Docker Desktop via `http://api.stockresearch.local`, kind via `http://localhost:30810`); changed UI pages return 200 with no console errors (Playwright with `channel="msedge"`).

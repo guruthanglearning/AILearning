@@ -215,6 +215,8 @@ async function main() {
     ['/logs',       'Logs',       /log|error|event|timestamp|no error|clear/i],
     ['/settings',   'Settings',   /setting|preference|portfolio|risk|model|save/i],
     ['/keys',       'API Keys',   /api key|create|generate|key|token|no key/i],
+    ['/value',      'Value',      /cheapness|f-score|all sectors/i],
+    ['/docs',       'Docs',       /documentation/i],
   ];
 
   for (let pi = 0; pi < pages.length; pi++) {
@@ -234,7 +236,7 @@ async function main() {
   }
 
   // ── API health ─────────────────────────────────────────────────────────────
-  console.log('\n[15] API health check');
+  console.log(`\n[${pages.length + 8}] API health check`);
   {
     const { ctx, page } = await openPage(browser);
     try {
@@ -263,6 +265,7 @@ async function main() {
     console.log('\nWarnings:');
     results.filter(r => r.ok === null).forEach(r => console.log(`  ⚠️  ${r.name}: ${r.detail}`));
   }
+  if (failed > 0) process.exitCode = 1;
 }
 
 main().catch(e => { console.error(e); process.exit(1); });

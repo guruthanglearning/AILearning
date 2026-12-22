@@ -366,6 +366,22 @@ async function main() {
     await ctx.close();
   }
 
+  // ── 16. Value Screener ───────────────────────────────────────────────────────
+  console.log('\n[16] Value Screener page');
+  {
+    const { ctx, page, errors } = await openPage(browser);
+    try {
+      await nav(page, '/value');
+      await page.waitForTimeout(3000);
+      const body = await page.locator('body').innerText();
+      if (/cheapness|f-score|all sectors/i.test(body)) pass('Value — page content present');
+      else fail('Value — page content present');
+      if (corsErrors(errors).length) fail('Value — no CORS errors', corsErrors(errors)[0].slice(0,80));
+      else pass('Value — no CORS errors');
+    } catch (e) { fail('Value', e.message.slice(0, 80)); }
+    await ctx.close();
+  }
+
   await browser.close();
 
   // ── Summary ────────────────────────────────────────────────────────────────
@@ -385,6 +401,7 @@ async function main() {
     console.log('\nWarnings:');
     results.filter(r => r.ok === null).forEach(r => console.log(`  ⚠️  ${r.name}: ${r.detail}`));
   }
+  if (failed > 0) process.exitCode = 1;
 }
 
 main().catch(e => { console.error(e); process.exit(1); });

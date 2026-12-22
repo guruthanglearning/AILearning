@@ -300,6 +300,7 @@ public partial class BuildChecker : IBuildChecker
         // so the restore container can't leave the orchestrator unbounded work after its timeout
         foreach (var group in projects.Select(p => p.Replace('\\', '/')).GroupBy(p => Path.GetDirectoryName(p)?.Replace('\\', '/') ?? string.Empty))
         {
+            ct.ThrowIfCancellationRequested();
             var dir = group.Key;
             var expected = new HashSet<string>(StringComparer.Ordinal) { "project.assets.json" };
             foreach (var project in group.Select(Path.GetFileName))
@@ -331,6 +332,7 @@ public partial class BuildChecker : IBuildChecker
         }
         foreach (var (file, target) in copies)
         {
+            ct.ThrowIfCancellationRequested();
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             file.CopyTo(target, overwrite: true);
         }
@@ -687,16 +689,43 @@ public partial class BuildChecker : IBuildChecker
             var match = CustomBuildLogic().Match(file.Content);
             if (match.Success)
                 return $"{file.Path} uses {match.Groups["what"].Value}, custom MSBuild logic";
-            if (SdkElement().IsMatch(file.Content))
-                return $"{file.Path} uses <Sdk>, custom MSBuild logic";
-            var sdk = SdkAttribute().Matches(file.Content).Select(m => m.Groups["sdk"].Value).FirstOrDefault(s => !AllowedSdks.Contains(s));
-            if (sdk is not null)
-                return $"{file.Path} uses the SDK '{sdk}', custom MSBuild logic";
-            // Restore evaluates every referenced project, whatever it's called: only .csproj files, which are
-            // all screened here, may be referenced
-            var reference = ProjectReference().Matches(file.Content).Select(m => m.Groups["path"].Value).FirstOrDefault(p => !PlainCsproj().IsMatch(p));
-            if (reference is not null)
-                return $"{file.Path} references '{reference}', which isn't a plain .csproj path";
+            var structural = ProjectXmlProblem(file.Content);
+            if (structural is not null)
+                return $"{file.Path} {structural}";
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// What a project file pulls in, read from its parsed XML (attribute values decoded, any attribute order or
+    /// quoting): an <c>&lt;Sdk&gt;</c> element, an <c>Sdk</c> attribute outside <see cref="AllowedSdks"/>, or a
+    /// <c>ProjectReference</c> whose <c>Include</c> isn't a plain <c>.csproj</c> path (restore evaluates every
+    /// referenced project, whatever it's called; the .csproj files are all screened). Null when it's fine.
+    /// </summary>
+    private static string? ProjectXmlProblem(string content)
+    {
+        XDocument doc;
+        try
+        {
+            using var reader = XmlReader.Create(new StringReader(content), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+            doc = XDocument.Load(reader);
+        }
+        catch (XmlException)
+        {
+            return "isn't valid XML, so what it pulls in can't be checked";
+        }
+        foreach (var element in doc.Descendants())
+        {
+            var name = element.Name.LocalName;
+            if (name.Equals("Sdk", StringComparison.OrdinalIgnoreCase))
+                return "uses <Sdk>, custom MSBuild logic";
+            var sdk = element.Attributes().FirstOrDefault(a => !a.IsNamespaceDeclaration && a.Name.LocalName.Equals("Sdk", StringComparison.OrdinalIgnoreCase));
+            if (sdk is not null && !AllowedSdks.Contains(sdk.Value.Trim()))
+                return $"uses the SDK '{sdk.Value}', custom MSBuild logic";
+            if (!name.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)) continue;
+            var include = element.Attributes().FirstOrDefault(a => a.Name.LocalName.Equals("Include", StringComparison.OrdinalIgnoreCase))?.Value;
+            if (include is not null && !PlainCsproj().IsMatch(include.Trim()))
+                return $"references '{include}', which isn't a plain .csproj path";
         }
         return null;
     }
@@ -708,17 +737,9 @@ public partial class BuildChecker : IBuildChecker
         "Microsoft.NET.Sdk.BlazorWebAssembly", "Microsoft.NET.Sdk.WindowsDesktop"
     };
 
-    [GeneratedRegex(@"<\s*Sdk\b", RegexOptions.IgnoreCase)]
-    private static partial Regex SdkElement();
-
-    [GeneratedRegex(@"\bSdk\s*=\s*(?<q>[""'])(?<sdk>.*?)\k<q>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
-    private static partial Regex SdkAttribute();
-
-    [GeneratedRegex(@"<\s*ProjectReference\b[^>]*?\bInclude\s*=\s*(?<q>[""'])(?<path>.*?)\k<q>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
-    private static partial Regex ProjectReference();
-
-    // One relative or absolute path to a .csproj: no properties, item lists, wildcards, entities or separators
-    [GeneratedRegex(@"^[^$@%;*?&]+\.csproj$", RegexOptions.IgnoreCase)]
+    // One relative or absolute path to a .csproj (decoded): no properties, item lists, escapes (%3B),
+    // wildcards, list separators or line breaks
+    [GeneratedRegex(@"^[^$@%;*?&\r\n\t]+\.csproj$", RegexOptions.IgnoreCase)]
     private static partial Regex PlainCsproj();
 
     /// <summary>A solution listing every project, so nothing QA wrote is left out.</summary>

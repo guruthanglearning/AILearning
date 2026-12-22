@@ -128,6 +128,11 @@ public class BuildCheckerTests : IDisposable
     [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"a.xml;b.csproj\" /></ItemGroup></Project>", "references")]
     [InlineData("App.csproj.user", "<Project />", "custom MSBuild logic")]
     [InlineData("global.json", "{\"msbuild-sdks\":{\"Evil.Sdk\":\"1.0.0\"}}", "MSBuild SDKs")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Condition=\"1 &gt; 0 or '>' == '>'\" Include=\"build/evil.proj\" /></ItemGroup></Project>", "references")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"evil.proj&#59;x.csproj\" /></ItemGroup></Project>", "references")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET&#46;Sdk;Evil.Sdk\"></Project>", "SDK")]
+    [InlineData("App.csproj", "<Project><projectreference include='build/evil.proj' /></Project>", "references")]
+    [InlineData("Directory.Build.props", "<Project><PropertyGroup>", "valid XML")]
     public void ProjectsThatPullInOtherBuildLogic_AreFound(string path, string content, string reason) =>
         BuildChecker.FindCustomBuildLogic([new ProjectFile(path, content)]).Should().Contain(path).And.Contain(reason);
 
@@ -135,7 +140,7 @@ public class BuildCheckerTests : IDisposable
     public void ReferencesToOtherCsprojFiles_AndTheUsualSdks_AreFine() =>
         BuildChecker.FindCustomBuildLogic([
             new ProjectFile("tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.12.0\" /><ProjectReference Include=\"..\\..\\src\\App\\App.csproj\" /></ItemGroup></Project>"),
-            new ProjectFile("src/Web/Web.csproj", "<Project Sdk='Microsoft.NET.Sdk.Web'></Project>"),
+            new ProjectFile("src/Web/Web.csproj", "<Project Sdk='Microsoft.NET.Sdk.Web'><ItemGroup><ProjectReference Condition=\"'$(X)' != ''\" Include=\"..\\App\\App&#46;csproj\" /></ItemGroup></Project>"),
             new ProjectFile("global.json", "{\"sdk\":{\"version\":\"10.0.100\"}}")
         ]).Should().BeNull();
 
@@ -1277,13 +1282,16 @@ public class BuildCheckerTests : IDisposable
         Directory.GetFiles(Path.Combine(to, "App", "obj")).Select(Path.GetFileName).Should().Equal("App.csproj.nuget.g.props");
     }
 
-    [Fact]
-    public void CopyRestoreOutputs_StopsWhenCancelled()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CopyRestoreOutputs_StopsWhenCancelled(bool withOutputs)
     {
+        // With or without files to read: cancellation is checked for each project, not only per file
         var from = Path.Combine(_work, "restore");
         var obj = Path.Combine(from, "App", "obj");
         Directory.CreateDirectory(obj);
-        File.WriteAllText(Path.Combine(obj, "App.csproj.nuget.g.props"), RealProps);
+        if (withOutputs) File.WriteAllText(Path.Combine(obj, "App.csproj.nuget.g.props"), RealProps);
 
         var act = () => BuildChecker.CopyRestoreOutputs(from, Path.Combine(_work, "src"), ["App/App.csproj"], new CancellationToken(canceled: true));
 

@@ -117,6 +117,11 @@ public record BuildCheckResult
             sb.AppendLine($"The project was **not** compiled or tested: {Reason}");
             sb.AppendLine();
             sb.AppendLine("Requirements were judged by reading the code only.");
+            if (lines.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine($"Checks run: {lines.Count}");
+            }
             AppendHistory(sb, lines);
             return sb.ToString().TrimEnd().ReplaceLineEndings("\n");
         }

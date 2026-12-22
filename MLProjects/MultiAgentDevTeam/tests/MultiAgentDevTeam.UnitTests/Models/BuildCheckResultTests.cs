@@ -124,7 +124,7 @@ public class BuildCheckResultTests
         // An earlier failure (attempt 1) stands after two more checks; a skipped result still lists them all
         (Compile with { Attempt = 1 }).ToMarkdown(["attempt 1", "attempt 2", "attempt 3"]).Should().Contain("| Checks run | 3 |");
         BuildCheckResult.Skipped("the re-check couldn't run").ToMarkdown(["attempt 1: passed", "attempt 2: skipped"]).Should()
-            .Contain("**not** compiled or tested").And.Contain("## History\n- attempt 1: passed\n- attempt 2: skipped");
+            .Contain("**not** compiled or tested").And.Contain("Checks run: 2").And.Contain("## History\n- attempt 1: passed\n- attempt 2: skipped");
     }
 
     [Fact]

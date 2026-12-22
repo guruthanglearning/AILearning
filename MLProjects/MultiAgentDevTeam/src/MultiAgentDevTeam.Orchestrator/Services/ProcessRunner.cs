@@ -34,9 +34,8 @@ public class ProcessRunner : IProcessRunner
 
         using var process = new Process { StartInfo = info };
         var output = new StringBuilder();
-        void Append(string? line)
+        void Append(string line)
         {
-            if (line is null) return;
             lock (output)
             {
                 output.AppendLine(line);
@@ -44,8 +43,6 @@ public class ProcessRunner : IProcessRunner
                     output.Remove(0, output.Length - MaxOutputChars);
             }
         }
-        process.OutputDataReceived += (_, e) => Append(e.Data);
-        process.ErrorDataReceived += (_, e) => Append(e.Data);
 
         try
         {
@@ -55,8 +52,7 @@ public class ProcessRunner : IProcessRunner
         {
             return new ProcessResult(-1, ex.Message, StartFailed: true);
         }
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
+        var readers = Task.WhenAll(Pump(process.StandardOutput, Append), Pump(process.StandardError, Append));
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
@@ -67,12 +63,41 @@ public class ProcessRunner : IProcessRunner
         catch (OperationCanceledException)
         {
             try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            // The pipes close with the process; don't wait long for anything that inherited them
+            await Task.WhenAny(readers, Task.Delay(TimeSpan.FromSeconds(5), CancellationToken.None));
             ct.ThrowIfCancellationRequested();
             return new ProcessResult(-1, Tail(output), TimedOut: true);
         }
-        // Flushes the redirected streams
-        process.WaitForExit();
+        // The rest of the output, up to the end of both streams
+        await readers;
         return new ProcessResult(process.ExitCode, Tail(output));
+    }
+
+    /// <summary>
+    /// Reads a stream in fixed-size chunks and hands on whole lines, each cut to <see cref="MaxOutputChars"/>,
+    /// so memory stays bounded even for a line that never ends (line-based reading would buffer all of it).
+    /// </summary>
+    private static async Task Pump(StreamReader reader, Action<string> append)
+    {
+        var buffer = new char[4096];
+        var line = new StringBuilder();
+        int read;
+        while ((read = await reader.ReadAsync(buffer.AsMemory())) > 0)
+        {
+            foreach (var c in buffer.AsSpan(0, read))
+            {
+                if (c == '\n')
+                {
+                    append(line.ToString().TrimEnd('\r'));
+                    line.Clear();
+                }
+                else if (line.Length < MaxOutputChars)
+                {
+                    line.Append(c);
+                }
+            }
+        }
+        if (line.Length > 0) append(line.ToString().TrimEnd('\r'));
     }
 
     private static string Tail(StringBuilder output)

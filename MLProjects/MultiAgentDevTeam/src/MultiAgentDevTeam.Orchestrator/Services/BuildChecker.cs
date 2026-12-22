@@ -516,6 +516,7 @@ public partial class BuildChecker : IBuildChecker
                 }
             foreach (var section in rootElement.EnumerateObject().Where(p => p.Name != "logs"))
             {
+                if (!IsAllowedAssetsPath(section.Name, null)) return $"the path {section.Name}";
                 // Every library is an object with a checked path by now
                 var problem = section.Name == "libraries" && section.Value.ValueKind == JsonValueKind.Object
                     ? section.Value.EnumerateObject().Select(LibraryPathProblem).FirstOrDefault(p => p is not null)
@@ -922,7 +923,7 @@ public partial class BuildChecker : IBuildChecker
                 ? single : null;
             var summaryOutcome = (string?)summary?.Attribute("outcome");
             if (counters is null || summaryOutcome is null || !CountersValid(counters)) consistent = false;
-            long reportFailed = 0, reportSkipped = 0;
+            long reportPassed = 0, reportFailed = 0, reportSkipped = 0;
             if (counters is not null)
             {
                 // As the TRX logger writes them: a skipped test is in total but not in executed (notExecuted
@@ -938,12 +939,15 @@ public partial class BuildChecker : IBuildChecker
                 // disagrees with the counters is a report that contradicts itself
                 if (summaryOutcome == "Completed" == (f > 0)) consistent = false;
                 total += t; passed += p; failed += f; skipped += Math.Max(t - e, 0);
+                reportPassed = p;
                 reportFailed = f;
                 reportSkipped = Math.Max(t - e, 0);
             }
 
-            // Nor may it list more skipped tests than its counters leave unexecuted
-            if (doc.Descendants(Trx + "UnitTestResult").Count(r => string.Equals((string?)r.Attribute("outcome"), "NotExecuted", StringComparison.OrdinalIgnoreCase)) > reportSkipped)
+            // Nor may it list more passing or skipped tests than its counters count
+            var outcomes = doc.Descendants(Trx + "UnitTestResult").Select(r => (string?)r.Attribute("outcome") ?? string.Empty).ToList();
+            if (outcomes.Count(o => PassedOutcomes.Contains(o, StringComparer.OrdinalIgnoreCase)) > reportPassed
+                || outcomes.Count(o => o.Equals("NotExecuted", StringComparison.OrdinalIgnoreCase)) > reportSkipped)
                 consistent = false;
 
             var failing = doc.Descendants(Trx + "UnitTestResult")

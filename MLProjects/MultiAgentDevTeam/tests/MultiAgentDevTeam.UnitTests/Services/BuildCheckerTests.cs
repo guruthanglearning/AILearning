@@ -970,6 +970,7 @@ public class BuildCheckerTests : IDisposable
     [InlineData("<ResultSummary outcome=\"Warning\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a summary the logger doesn't write for a pass")]
     [InlineData("<Results><UnitTestResult testName=\"T.Maybe\" outcome=\"Inconclusive\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "an inconclusive result the counters call a pass")]
     [InlineData("<Results><UnitTestResult testName=\"T.Never\" outcome=\"NotRunnable\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a not-runnable result the counters call a pass")]
+    [InlineData("<Results><UnitTestResult testName=\"T.A\" outcome=\"Passed\"/><UnitTestResult testName=\"T.B\" outcome=\"Passed\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "more passing results than the counters count")]
     [InlineData("<Results><UnitTestResult testName=\"T.Skip\" outcome=\"NotExecuted\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a skipped result the counters say ran")]
     [InlineData("<ResultSummary><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "no summary outcome")]
     [InlineData("<ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/><Counters total=\"1\" executed=\"1\" passed=\"0\" failed=\"1\"/></ResultSummary>", "two sets of counters")]
@@ -1205,6 +1206,7 @@ public class BuildCheckerTests : IDisposable
     [InlineData("""{"libraries":{"x/1":{"type":"package","path":"x/1","sha512":7}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../src/G/evil/../../../../etc/x","path":"../../src/G/G.csproj"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"project":{"restore":{"packagesPath":"/src/","packagesPath":"/root/.nuget/packages/"}}}""")]
+    [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"../outside":{}}""")]
     public void AssetsProblem_RejectsOtherPackageFoldersAndPaths(string json)
     {
         BuildChecker.AssetsProblem(RealAssets, "tests/G.Tests").Should().BeNull();

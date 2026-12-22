@@ -39,6 +39,21 @@ public class ProcessRunnerTests
     }
 
     [Fact]
+    public async Task ALineThatNeverEnds_IsCutToTheLimit()
+    {
+        // 8 MB with no newline: read in chunks and cut, never buffered whole
+        var (file, args) = OperatingSystem.IsWindows()
+            ? ("powershell", new[] { "-NoProfile", "-Command", "[Console]::Out.Write('a' * 8000000); [Console]::Out.WriteLine(); 'done'" })
+            : ("sh", new[] { "-c", "head -c 8000000 /dev/zero | tr '\\0' a; echo; echo done" });
+
+        var result = await _runner.RunAsync(file, args, TimeSpan.FromSeconds(60));
+
+        result.Succeeded.Should().BeTrue();
+        result.Output.Length.Should().BeLessThanOrEqualTo(ProcessRunner.MaxOutputChars);
+        result.Output.TrimEnd().Should().EndWith("done", "lines after the long one still arrive");
+    }
+
+    [Fact]
     public async Task SlowProcess_IsKilledAtTheTimeout()
     {
         var (file, args) = OperatingSystem.IsWindows()

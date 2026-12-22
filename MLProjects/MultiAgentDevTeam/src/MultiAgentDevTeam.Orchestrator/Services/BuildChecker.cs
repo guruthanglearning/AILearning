@@ -490,7 +490,7 @@ public partial class BuildChecker : IBuildChecker
     {
         // A package hash is base64 (it may hold '/'), and nothing but one
         if (key == "sha512") return IsSha512(text);
-        if (text.StartsWith('\\')) return false;
+        if (text.StartsWith('\\') || text == "..") return false;
         if (!text.Contains('/') && !text.Contains('\\')) return !(text.Length >= 2 && text[1] == ':' && char.IsLetter(text[0]));
         if (text.StartsWith("https://", StringComparison.Ordinal) || text.StartsWith("http://", StringComparison.Ordinal)) return true;
         if (text.Contains(':') || text.Split('/', '\\').Any(segment => segment == "..")) return false;
@@ -569,9 +569,12 @@ public partial class BuildChecker : IBuildChecker
         return rest.Length > 0 && !rest.Contains("$(", StringComparison.Ordinal) && IsPlainRelative(rest);
     }
 
-    /// <summary>A relative path that stays where it starts: not rooted, no <c>..</c> segment, no drive or colon.</summary>
+    /// <summary>
+    /// A relative path that stays where it starts: not rooted, no <c>..</c> segment, no drive or colon, and no
+    /// <c>%</c>, since MSBuild unescapes <c>%XX</c> in an import (<c>%2E%2E</c> is <c>..</c>) and NuGet never writes one.
+    /// </summary>
     private static bool IsPlainRelative(string path) =>
-        !path.StartsWith('/') && !path.StartsWith('\\') && !path.Contains(':')
+        !path.StartsWith('/') && !path.StartsWith('\\') && !path.Contains(':') && !path.Contains('%')
         && !path.Split('/', '\\').Any(segment => segment == "..");
 
     /// <summary>

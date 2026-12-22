@@ -1531,6 +1531,8 @@ public class BuildCheckerTests : IDisposable
     [InlineData(">True</RestoreSuccess>", ">True</RestoreSuccess><CustomBeforeMicrosoftCommonTargets>/src/evil.xml</CustomBeforeMicrosoftCommonTargets>", "property")]
     [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "/src/evil.props\" Condition", "import")]
     [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "$(NuGetPackageRoot)../../src/evil.props\" Condition", "import")]
+    [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "$(NuGetPackageRoot)%2E%2E/%2E%2E/src/evil.props\" Condition", "import")]
+    [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "$(NuGetPackageRoot)xunit.core/%2e%2e/%2e%2e/%2e%2e/src/evil.props\" Condition", "import")]
     [InlineData(">True</RestoreSuccess>", ">$([System.IO.File]::ReadAllText('/x'))</RestoreSuccess>", "property function")]
     [InlineData("<SourceRoot Include=\"/root/.nuget/packages/\" />", "<Compile Include=\"/tmp/x.cs\" />", "item")]
     [InlineData("</ImportGroup>", "</ImportGroup><Target Name=\"X\" />", "Target")]
@@ -1573,6 +1575,8 @@ public class BuildCheckerTests : IDisposable
     [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../src/G/evil/../../../../etc/x","path":"../../src/G/G.csproj"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"project":{"restore":{"packagesPath":"/src/","packagesPath":"/root/.nuget/packages/"}}}""")]
     [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"../outside":{}}""")]
+    [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"..":{}}""")]
+    [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"project":{"frameworks":{"net10.0":{"x":".."}}}}""")]
     [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"\uD800":{}}""")]
     [InlineData("""{"libraries":{"x/1":{"type":"package","path":"x/\uDC00","sha512":"/6IgWhFml9eVnMWpnLHi7NzZQdZxiEnTlmHRZpq8Ki8vCkODW3/p9t3t+hsHWEhpLhwbHKOgL4cQ4ABZ2At1pg=="}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     public void AssetsProblem_RejectsOtherPackageFoldersAndPaths(string json)

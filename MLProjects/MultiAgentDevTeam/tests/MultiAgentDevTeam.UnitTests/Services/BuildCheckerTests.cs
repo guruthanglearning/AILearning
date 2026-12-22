@@ -967,6 +967,9 @@ public class BuildCheckerTests : IDisposable
     [Theory]
     [InlineData("<ResultSummary outcome=\"Failed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a failed summary with passing counters")]
     [InlineData("<ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"0\" failed=\"1\"/></ResultSummary>", "a completed summary with a failure")]
+    [InlineData("<ResultSummary outcome=\"Warning\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a summary the logger doesn't write for a pass")]
+    [InlineData("<Results><UnitTestResult testName=\"T.Maybe\" outcome=\"Inconclusive\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "an inconclusive result the counters call a pass")]
+    [InlineData("<Results><UnitTestResult testName=\"T.Never\" outcome=\"NotRunnable\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a not-runnable result the counters call a pass")]
     [InlineData("<ResultSummary><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "no summary outcome")]
     [InlineData("<ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/><Counters total=\"1\" executed=\"1\" passed=\"0\" failed=\"1\"/></ResultSummary>", "two sets of counters")]
     [InlineData("<ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary><ResultSummary outcome=\"Failed\"/>", "two summaries")]
@@ -1113,6 +1116,21 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public void NuGetImportProblem_RefusesAnImportBeforeThePackageRootIsSet()
+    {
+        // MSBuild evaluates in document order, so this import would see an empty $(NuGetPackageRoot)
+        var props = RealProps.ReplaceLineEndings("\n");
+        var start = props.IndexOf("  <ImportGroup", StringComparison.Ordinal);
+        var end = props.IndexOf("</ImportGroup>\n", StringComparison.Ordinal) + "</ImportGroup>\n".Length;
+        var imports = props[start..end];
+        var first = props.IndexOf("  <PropertyGroup", StringComparison.Ordinal);
+        var reordered = props.Remove(start, end - start).Insert(first, imports);
+        reordered.IndexOf("<ImportGroup", StringComparison.Ordinal).Should().BeLessThan(reordered.IndexOf("<NuGetPackageRoot", StringComparison.Ordinal));
+
+        BuildChecker.NuGetImportProblem(reordered, definesPackageRoot: true).Should().Contain("before NuGetPackageRoot");
+    }
+
+    [Fact]
     public void CopyRestoreOutputs_RefusesTargetsWithoutTheirProps()
     {
         var from = Path.Combine(_work, "restore");
@@ -1150,8 +1168,8 @@ public class BuildCheckerTests : IDisposable
     [Theory]
     [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{},"/src/":{}}}""")]
     [InlineData("""{"packageFolders":{"/tmp/":{}}}""")]
-    [InlineData("""{"libraries":{"x/1":{"path":"../../src"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
-    [InlineData("""{"libraries":{"x/1":{"path":"/src/x"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"sha512":"/6IgWhFml9eVnMWpnLHi7NzZQdZxiEnTlmHRZpq8Ki8vCkODW3/p9t3t+hsHWEhpLhwbHKOgL4cQ4ABZ2At1pg==","path":"../../src"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"sha512":"/6IgWhFml9eVnMWpnLHi7NzZQdZxiEnTlmHRZpq8Ki8vCkODW3/p9t3t+hsHWEhpLhwbHKOgL4cQ4ABZ2At1pg==","path":"/src/x"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("not json")]
     [InlineData("""{"libraries":{"x/1":{"type":"package"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"project":{"restore":{"packagesPath":"/src/"}}}""")]
@@ -1162,10 +1180,13 @@ public class BuildCheckerTests : IDisposable
     [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../src/G/evil.props"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"project":{"restore":{"path":"../../../etc"}}}""")]
     [InlineData("""{"targets":{"net10.0":{"x/1":{"path":"../../evil.targets"}}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
-    [InlineData("""{"libraries":{"x/1":{"path":"x/1","files":["../../evil.targets"]}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"sha512":"/6IgWhFml9eVnMWpnLHi7NzZQdZxiEnTlmHRZpq8Ki8vCkODW3/p9t3t+hsHWEhpLhwbHKOgL4cQ4ABZ2At1pg==","path":"x/1","files":["../../evil.targets"]}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"libraries":{"x/1":{"path":"x/1","sha512":"../../evil"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
-    [InlineData("""{"libraries":{"x/1":{"path":"\\evil"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"sha512":"/6IgWhFml9eVnMWpnLHi7NzZQdZxiEnTlmHRZpq8Ki8vCkODW3/p9t3t+hsHWEhpLhwbHKOgL4cQ4ABZ2At1pg==","path":"\\evil"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"targets":{"net10.0":{"x/1":{"compile":{"\\evil.dll":{}}}}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"type":"package","path":"x/1","sha512":"/6IgWhFml9eVnMWpnLHi7NzZQdZxiEnTlmHRZpq8Ki8vCkODW3/p9t3t+hsHWEhpLhwbHKOgL4cQ4ABZ2At1pg==","msbuildProject":"../../evil.csproj"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"type":"package","path":"x/1"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"type":"package","path":"x/1","sha512":7}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     public void AssetsProblem_RejectsOtherPackageFoldersAndPaths(string json)
     {
         BuildChecker.AssetsProblem(RealAssets, "tests/G.Tests").Should().BeNull();

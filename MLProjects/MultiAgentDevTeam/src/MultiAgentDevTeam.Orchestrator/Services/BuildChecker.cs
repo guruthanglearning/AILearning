@@ -284,7 +284,7 @@ public partial class BuildChecker : IBuildChecker
     /// that points the build elsewhere (a property function, an item transform, another property such as
     /// <c>CustomBeforeMicrosoftCommonTargets</c>, an import from outside the package folder). With
     /// <paramref name="definesPackageRoot"/> (a <c>.props</c> file, imported before any <c>.targets</c>) the file
-    /// must also set <c>NuGetPackageRoot</c>, under no condition but NuGet's own two, which always hold in the
+    /// must also set <c>NuGetPackageRoot</c>, before any import, under no condition but NuGet's own two, which always hold in the
     /// build: the project files can't set <c>NuGetPackageRoot</c> or <c>ExcludeRestorePackageImports</c>
     /// (<see cref="FindCustomBuildLogic"/>), so every <c>$(NuGetPackageRoot)</c> import is in the package folder.
     /// </summary>
@@ -337,6 +337,8 @@ public partial class BuildChecker : IBuildChecker
                     "ItemGroup" => null,
                     "ImportGroup" when name != "Import" || item.Attributes().Any(a => a.Name != "Project" && a.Name != "Condition") => $"<{name}> in an ImportGroup",
                     "ImportGroup" when !IsPackageImport((string?)item.Attribute("Project")) => $"an import of {(string?)item.Attribute("Project")}",
+                    // MSBuild evaluates in document order: an import above the root's definition sees it empty
+                    "ImportGroup" when definesPackageRoot && !rootDefined => "an import before NuGetPackageRoot is set",
                     "ImportGroup" => null,
                     _ => $"<{group.Name.LocalName}>"
                 };
@@ -392,6 +394,9 @@ public partial class BuildChecker : IBuildChecker
         return !text.StartsWith('/') || AssetsRoots.Any(root => text.StartsWith(root, StringComparison.Ordinal));
     }
 
+    private static bool IsProjectLibrary(JsonElement library) =>
+        library.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.GetString() == "project";
+
     private static bool IsSha512(string text)
     {
         Span<byte> hash = stackalloc byte[64];
@@ -399,14 +404,15 @@ public partial class BuildChecker : IBuildChecker
     }
 
     /// <summary>
-    /// The first bad path in a library entry of the assets file: its name and every field but <c>path</c> and
-    /// <c>msbuildProject</c>, which <see cref="AssetsProblem"/> checked already (a project reference's may hold
-    /// <c>..</c>, as long as it stays inside the project).
+    /// The first bad path in a library entry of the assets file: its name and every field but those
+    /// <see cref="AssetsProblem"/> checked already, <c>path</c> and, for a project reference, <c>msbuildProject</c>
+    /// (a project reference's may hold <c>..</c>, as long as it stays inside the project).
     /// </summary>
     private static string? LibraryPathProblem(JsonProperty library)
     {
         if (!IsAllowedAssetsPath(library.Name, null)) return $"the path {library.Name}";
-        foreach (var field in library.Value.EnumerateObject().Where(f => f.Name is not ("path" or "msbuildProject")))
+        var isProject = IsProjectLibrary(library.Value);
+        foreach (var field in library.Value.EnumerateObject().Where(f => f.Name != "path" && !(isProject && f.Name == "msbuildProject")))
         {
             if (!IsAllowedAssetsPath(field.Name, null)) return $"the path {field.Name}";
             var problem = AssetsPathProblem(field.Value, field.Name);
@@ -478,8 +484,10 @@ public partial class BuildChecker : IBuildChecker
                     if (library.Value.ValueKind != JsonValueKind.Object || !library.Value.TryGetProperty("path", out var path)
                         || path.ValueKind != JsonValueKind.String)
                         return $"no library path for {library.Name}";
-                    var isProject = library.Value.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
-                                    && type.GetString() == "project";
+                    var isProject = IsProjectLibrary(library.Value);
+                    // NuGet hashes every package it extracts
+                    if (!isProject && (!library.Value.TryGetProperty("sha512", out var hash) || hash.ValueKind != JsonValueKind.String))
+                        return $"no package hash for {library.Name}";
                     if (isProject ? !IsProjectInside(projectDir, path.GetString()!) : !IsPlainRelative(path.GetString()!))
                         return $"the library path of {library.Name}";
                     if (isProject && library.Value.TryGetProperty("msbuildProject", out var msbuild)
@@ -518,8 +526,8 @@ public partial class BuildChecker : IBuildChecker
 
     /// <summary>
     /// A hash of the files that can change the build's outcome, so the orchestrator can tell whether DevOps
-    /// changed them after the check. That's every file except the few that can't be compiled or read by a
-    /// test: files named exactly Dockerfile or .dockerignore, and workflow and docs files (.yml, .yaml, .md)
+    /// changed them after the check. That's every file except a few that aren't compiled: files named
+    /// Dockerfile or .dockerignore (in any casing), and workflow and docs files (.yml, .yaml, .md, any casing)
     /// under the top-level .github/. Anything else there counts: a .csproj under .github/ is built, and a
     /// .cs file there is compiled by a project at the root. The excluded files are assumed not to change what
     /// the build and tests do: a test that reads the Dockerfile itself wouldn't be re-run for a DevOps change to it.
@@ -908,14 +916,13 @@ public partial class BuildChecker : IBuildChecker
                 if (e > t || p + f != e || Count(counters, "notExecuted") > t - e) consistent = false;
                 // The logger's summary is Completed when nothing failed and Failed otherwise: a summary that
                 // disagrees with the counters is a report that contradicts itself
-                var summaryPassed = summaryOutcome is "Completed" or "Passed" or "Warning";
-                if (summaryPassed == (f > 0)) consistent = false;
+                if (summaryOutcome == "Completed" == (f > 0)) consistent = false;
                 total += t; passed += p; failed += f; skipped += Math.Max(t - e, 0);
                 reportFailed = f;
             }
 
             var failing = doc.Descendants(Trx + "UnitTestResult")
-                .Where(r => (string?)r.Attribute("outcome") is "Failed" or "Error" or "Timeout" or "Aborted").ToList();
+                .Where(r => FailedOutcomes.Contains((string?)r.Attribute("outcome") ?? string.Empty, StringComparer.OrdinalIgnoreCase)).ToList();
             // A failing result that its own report's counters don't count is a contradiction too
             if (failing.Count > reportFailed) consistent = false;
             foreach (var result in failing.Take(BuildCheckResult.MaxListed - failures.Count))

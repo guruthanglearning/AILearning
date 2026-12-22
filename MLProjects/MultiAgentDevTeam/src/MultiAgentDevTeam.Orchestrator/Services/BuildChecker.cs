@@ -665,9 +665,10 @@ public partial class BuildChecker : IBuildChecker
     // could fill the shared package cache with packages from anywhere; the restore imports are trusted
     // only because NuGetPackageRoot is the check's package folder, which a project setting it (or turning the
     // imports off and on) would change; and the SDK's import hooks (Directory.Build.* paths, CustomBefore/After*,
-    // extension and obj folders, ImportByWildcard*, LanguageTargets) would point imports somewhere else. Every
-    // staged MSBuild project is screened anyway, whatever a hook points at; refusing them is a second layer
-    [GeneratedRegex(@"<\s*(?<what>Target|UsingTask|Exec|Import)\b|(?<what>InitialTargets)\s*=|(?<what>RestoreSources|RestoreAdditionalProjectSources|RestoreConfigFile|RestoreFallbackFolders|RestorePackagesPath|NuGetPackageRoot|NuGetPackageFolders|ExcludeRestorePackageImports|DirectoryBuildPropsPath|DirectoryBuildTargetsPath|DirectoryPackagesPropsPath|ImportDirectoryBuild\w*|ImportDirectoryPackagesProps|CustomBefore\w*|CustomAfter\w*|ImportByWildcard\w*|ImportUserLocationsByWildcard\w*|ImportProjectExtension\w*|MSBuildProjectExtensionsPath|BaseIntermediateOutputPath|MSBuildUserExtensionsPath|MSBuildExtensionsPath\w*|AlternateCommonProps|LanguageTargets)\b",
+    // extension and obj folders, ImportByWildcard*, LanguageTargets, and any property named *Targets, *Props,
+    // *TargetsPath or *PropsPath, such as CodeAnalysisTargets) would point imports somewhere else. Every staged
+    // MSBuild project is screened anyway, whatever a hook points at; refusing them is a second layer
+    [GeneratedRegex(@"<\s*(?<what>Target|UsingTask|Exec|Import)\b|(?<what>InitialTargets)\s*=|(?<what>RestoreSources|RestoreAdditionalProjectSources|RestoreConfigFile|RestoreFallbackFolders|RestorePackagesPath|NuGetPackageRoot|NuGetPackageFolders|ExcludeRestorePackageImports|DirectoryBuildPropsPath|DirectoryBuildTargetsPath|DirectoryPackagesPropsPath|ImportDirectoryBuild\w*|ImportDirectoryPackagesProps|CustomBefore\w*|CustomAfter\w*|ImportByWildcard\w*|ImportUserLocationsByWildcard\w*|ImportProjectExtension\w*|MSBuildProjectExtensionsPath|BaseIntermediateOutputPath|MSBuildUserExtensionsPath|MSBuildExtensionsPath\w*|AlternateCommonProps|LanguageTargets)\b|<\s*(?<what>[A-Za-z_][\w.-]*(?:Targets|Props|TargetsPath|PropsPath))[\s/>]",
         RegexOptions.IgnoreCase)]
     private static partial Regex CustomBuildLogic();
 
@@ -704,12 +705,20 @@ public partial class BuildChecker : IBuildChecker
         return null;
     }
 
+    /// <summary>
+    /// The text as MSBuild will read it: the UTF-8 bytes <see cref="ProjectWriter.WriteFilesAsync"/> writes (a leading
+    /// U+FEFF becomes a byte-order mark), with a DTD skipped as MSBuild skips it, never expanded or fetched.
+    /// </summary>
+    private static XmlReader ReadAsWritten(string content) =>
+        XmlReader.Create(new MemoryStream(new UTF8Encoding(false).GetBytes(content)),
+            new XmlReaderSettings { DtdProcessing = DtdProcessing.Ignore, XmlResolver = null });
+
     /// <summary>Whether text is an MSBuild project (XML whose root is <c>&lt;Project&gt;</c>), the only kind MSBuild imports.</summary>
     private static bool IsMsBuildProject(string content)
     {
         try
         {
-            using var reader = XmlReader.Create(new StringReader(content), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+            using var reader = ReadAsWritten(content);
             return reader.MoveToContent() == XmlNodeType.Element && reader.LocalName.Equals("Project", StringComparison.OrdinalIgnoreCase);
         }
         catch (XmlException)
@@ -750,7 +759,7 @@ public partial class BuildChecker : IBuildChecker
         XDocument doc;
         try
         {
-            using var reader = XmlReader.Create(new StringReader(content), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+            using var reader = ReadAsWritten(content);
             doc = XDocument.Load(reader);
         }
         catch (XmlException)

@@ -140,6 +140,12 @@ public class BuildCheckerTests : IDisposable
     [InlineData("data/anything.xml", "<?xml version=\"1.0\"?>\n<project><usingtask TaskName=\"X\" /></project>", "custom MSBuild logic")]
     [InlineData("global.json", "{\"msbuild\\u002dsdks\":{\"Evil.Sdk\":\"1.0.0\"}}", "MSBuild SDKs")]
     [InlineData("global.json", "{ not json", "valid JSON")]
+    [InlineData("hooks/bom.txt", "\uFEFF<Project><Target Name=\"X\" /></Project>", "Target")]
+    [InlineData("hooks/dtd.txt", "<!DOCTYPE p []><Project><UsingTask TaskName=\"X\" /></Project>", "UsingTask")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><CodeAnalysisTargets>hooks/x.txt</CodeAnalysisTargets></PropertyGroup></Project>", "CodeAnalysisTargets")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><MsTestToolsTargets>hooks/x.txt</MsTestToolsTargets></PropertyGroup></Project>", "MsTestToolsTargets")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><SomeFutureHookPropsPath>hooks/x.txt</SomeFutureHookPropsPath></PropertyGroup></Project>", "SomeFutureHookPropsPath")]
+    [InlineData("hooks/bom-sdk.txt", "\uFEFF<Project Sdk=\"Evil.Sdk/1.0.0\" />", "SDK")]
     public void ProjectsThatPullInOtherBuildLogic_AreFound(string path, string content, string reason) =>
         BuildChecker.FindCustomBuildLogic([new ProjectFile(path, content)]).Should().Contain(path).And.Contain(reason);
 
@@ -147,6 +153,7 @@ public class BuildCheckerTests : IDisposable
     public void ReferencesToOtherCsprojFiles_AndTheUsualSdks_AreFine() =>
         BuildChecker.FindCustomBuildLogic([
             new ProjectFile("tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.12.0\" /><ProjectReference Include=\"..\\..\\src\\App\\App.csproj\" /></ItemGroup></Project>"),
+            new ProjectFile("src/Bom/Bom.csproj", "\uFEFF<?xml version=\"1.0\" encoding=\"utf-8\"?><Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"),
             new ProjectFile("src/Web/Web.csproj", "<Project Sdk='Microsoft.NET.Sdk.Web'><ItemGroup><ProjectReference Condition=\"'$(X)' != ''\" Include=\"..\\App\\App&#46;csproj\" /></ItemGroup></Project>"),
             new ProjectFile("global.json", "{\"sdk\":{\"version\":\"10.0.100\"}, // comments are allowed\n}"),
             new ProjectFile("appsettings.json", "{\"Logging\":{}}"),

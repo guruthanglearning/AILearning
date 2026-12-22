@@ -1163,6 +1163,8 @@ public partial class BuildChecker : IBuildChecker
 
             // Nor may it list more passing or skipped tests than its counters count
             var outcomes = doc.Descendants(Trx + "UnitTestResult").Select(r => (string?)r.Attribute("outcome") ?? string.Empty).ToList();
+            // Every result the logger writes has one of the TRX outcomes: one with none, or another, says nothing
+            if (outcomes.Any(o => !KnownOutcomes.Contains(o, StringComparer.OrdinalIgnoreCase))) consistent = false;
             if (outcomes.Count(o => PassedOutcomes.Contains(o, StringComparer.OrdinalIgnoreCase)) > reportPassed
                 || outcomes.Count(o => o.Equals("NotExecuted", StringComparison.OrdinalIgnoreCase)) > reportSkipped)
                 consistent = false;
@@ -1188,6 +1190,9 @@ public partial class BuildChecker : IBuildChecker
 
     private static readonly string[] FailedOutcomes =
         ["failed", "error", "timeout", "aborted", "inconclusive", "passedButRunAborted", "notRunnable", "disconnected", "inProgress", "pending"];
+
+    /// <summary>Every outcome a TRX result can have (the schema's TestOutcome).</summary>
+    private static readonly string[] KnownOutcomes = [.. PassedOutcomes, .. FailedOutcomes, "notExecuted"];
 
     /// <summary>
     /// total and executed are present (the TRX logger always writes both) and every counter that's present is a

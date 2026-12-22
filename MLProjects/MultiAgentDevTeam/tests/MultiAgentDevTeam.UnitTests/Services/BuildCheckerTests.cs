@@ -1130,6 +1130,45 @@ public class BuildCheckerTests : IDisposable
         counts.Skipped.Should().Be(1);
     }
 
+    [Theory]
+    [InlineData("outcome=\"Bogus\"")]
+    [InlineData("")]
+    public void ParseTestResults_AResultWithAnUnknownOrMissingOutcome_IsInconsistent(string outcome)
+    {
+        // The counters vouch for one passing test; a second result with no real outcome rides along
+        var folder = Path.Combine(_work, "outcome" + outcome.Length);
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>" +
+            "<UnitTestResult testName=\"A\" outcome=\"Passed\"/>" +
+            $"<UnitTestResult testName=\"B\" {outcome}/>" +
+            "</Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary></TestRun>");
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
+    }
+
+    [Fact]
+    public void ParseTestResults_EveryKnownOutcomeIsAccepted()
+    {
+        // One result per TRX outcome, the counters matching: nothing here is a contradiction
+        var folder = Path.Combine(_work, "known");
+        Directory.CreateDirectory(folder);
+        string[] failing = ["Failed", "Error", "Timeout", "Aborted", "Inconclusive", "PassedButRunAborted", "NotRunnable", "Disconnected", "InProgress", "Pending"];
+        string[] passing = ["Passed", "Warning", "Completed"];
+        var results = string.Concat(failing.Concat(passing).Append("NotExecuted").Select((o, i) => $"<UnitTestResult testName=\"T{i}\" outcome=\"{o}\"/>"));
+        var counters = string.Concat(failing.Concat(passing).Select(o => $" {char.ToLowerInvariant(o[0])}{o[1..]}=\"1\""));
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>{results}</Results>" +
+            $"<ResultSummary outcome=\"Failed\"><Counters total=\"14\" executed=\"13\"{counters}/></ResultSummary></TestRun>");
+
+        var counts = BuildChecker.ParseTestResults(folder);
+
+        counts.Consistent.Should().BeTrue();
+        counts.Failed.Should().Be(10);
+        counts.Passed.Should().Be(3);
+        counts.Skipped.Should().Be(1);
+    }
+
     [Fact]
     public void ParseTestResults_LongTestNames_AreCutLikeMessages()
     {

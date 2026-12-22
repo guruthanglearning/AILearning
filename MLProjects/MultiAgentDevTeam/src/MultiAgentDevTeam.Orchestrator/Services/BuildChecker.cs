@@ -178,7 +178,7 @@ public partial class BuildChecker : IBuildChecker
             var result = ReadRestore(restoreOut, restore);
             if (result is null)
             {
-                var untrusted = CopyRestoreOutputs(restoreSrc, src, projects);
+                var untrusted = CopyRestoreOutputs(restoreSrc, src, projects, ct);
                 if (untrusted is not null)
                     return BuildCheckResult.Skipped($"{untrusted}, so the project wasn't built") with { Target = SolutionName, Duration = stopwatch.Elapsed };
                 OpenToContainer(root, [src], []);
@@ -291,21 +291,32 @@ public partial class BuildChecker : IBuildChecker
     /// (<see cref="NuGetImportProblem"/>, <see cref="AssetsProblem"/>). Returns what was wrong, before anything is
     /// copied, or null when everything was copied.
     /// </summary>
-    public static string? CopyRestoreOutputs(string from, string to, IEnumerable<string> projects)
+    public static string? CopyRestoreOutputs(string from, string to, IEnumerable<string> projects, CancellationToken ct = default)
     {
         var fromRoot = Path.GetFullPath(from);
         var copies = new List<(FileInfo File, string Target)>();
-        foreach (var dir in projects.Select(p => Path.GetDirectoryName(p.Replace('\\', '/')) ?? string.Empty).Distinct())
+        long totalBytes = 0;
+        // Only the names NuGet writes for these projects (three per project), within the total report limit,
+        // so the restore container can't leave the orchestrator unbounded work after its timeout
+        foreach (var group in projects.Select(p => p.Replace('\\', '/')).GroupBy(p => Path.GetDirectoryName(p)?.Replace('\\', '/') ?? string.Empty))
         {
+            var dir = group.Key;
+            var expected = new HashSet<string>(StringComparer.Ordinal) { "project.assets.json" };
+            foreach (var project in group.Select(Path.GetFileName))
+            {
+                expected.Add($"{project}.nuget.g.props");
+                expected.Add($"{project}.nuget.g.targets");
+            }
             var obj = Path.GetFullPath(Path.Combine(fromRoot, dir, "obj"));
             if (!Directory.Exists(obj)) continue;
             if (LinkOnTheWay(fromRoot, obj)) return $"restore left a link at {dir}/obj";
             var names = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var file in new DirectoryInfo(obj).EnumerateFiles())
+            foreach (var file in expected.Select(n => new FileInfo(Path.Combine(obj, n))).Where(f => f.Exists))
             {
-                if (!IsRestoreOutput(file.Name)) continue;
+                ct.ThrowIfCancellationRequested();
                 var name = $"{dir}/obj/{file.Name}".TrimStart('/');
                 if (!IsPlainFile(file) || file.Length > MaxReportBytes) return $"restore wrote {name} as something other than a plain file of a sensible size";
+                if ((totalBytes += file.Length) > MaxTotalReportBytes) return "restore wrote more than the report limit allows";
                 var text = File.ReadAllText(file.FullName);
                 var problem = file.Name == "project.assets.json"
                     ? AssetsProblem(text, dir)
@@ -325,11 +336,6 @@ public partial class BuildChecker : IBuildChecker
         }
         return null;
     }
-
-    private static bool IsRestoreOutput(string name) =>
-        name == "project.assets.json"
-        || name.EndsWith(".nuget.g.props", StringComparison.Ordinal)
-        || name.EndsWith(".nuget.g.targets", StringComparison.Ordinal);
 
     private static readonly XNamespace MsBuild = "http://schemas.microsoft.com/developer/msbuild/2003";
 
@@ -669,16 +675,51 @@ public partial class BuildChecker : IBuildChecker
             var name = Path.GetFileName(file.Path);
             if (name.Equals("nuget.config", StringComparison.OrdinalIgnoreCase))
                 return $"{file.Path} sets its own NuGet sources";
-            if (name.EndsWith(".targets", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".rsp", StringComparison.OrdinalIgnoreCase))
+            // .user files are imported by every project next to them, like .targets
+            if (name.EndsWith(".targets", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".rsp", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith(".user", StringComparison.OrdinalIgnoreCase))
                 return $"{file.Path} adds custom MSBuild logic";
+            // MSBuild SDKs named there are downloaded from NuGet and run while restore evaluates the project
+            if (name.Equals("global.json", StringComparison.OrdinalIgnoreCase) && file.Content.Contains("msbuild-sdks", StringComparison.OrdinalIgnoreCase))
+                return $"{file.Path} names MSBuild SDKs, custom MSBuild logic";
             if (!IsProject(name) && !name.EndsWith(".props", StringComparison.OrdinalIgnoreCase)) continue;
 
             var match = CustomBuildLogic().Match(file.Content);
             if (match.Success)
                 return $"{file.Path} uses {match.Groups["what"].Value}, custom MSBuild logic";
+            if (SdkElement().IsMatch(file.Content))
+                return $"{file.Path} uses <Sdk>, custom MSBuild logic";
+            var sdk = SdkAttribute().Matches(file.Content).Select(m => m.Groups["sdk"].Value).FirstOrDefault(s => !AllowedSdks.Contains(s));
+            if (sdk is not null)
+                return $"{file.Path} uses the SDK '{sdk}', custom MSBuild logic";
+            // Restore evaluates every referenced project, whatever it's called: only .csproj files, which are
+            // all screened here, may be referenced
+            var reference = ProjectReference().Matches(file.Content).Select(m => m.Groups["path"].Value).FirstOrDefault(p => !PlainCsproj().IsMatch(p));
+            if (reference is not null)
+                return $"{file.Path} references '{reference}', which isn't a plain .csproj path";
         }
         return null;
     }
+
+    /// <summary>The .NET SDKs a project may name; any other would be downloaded and run by restore.</summary>
+    private static readonly HashSet<string> AllowedSdks = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Microsoft.NET.Sdk", "Microsoft.NET.Sdk.Web", "Microsoft.NET.Sdk.Worker", "Microsoft.NET.Sdk.Razor",
+        "Microsoft.NET.Sdk.BlazorWebAssembly", "Microsoft.NET.Sdk.WindowsDesktop"
+    };
+
+    [GeneratedRegex(@"<\s*Sdk\b", RegexOptions.IgnoreCase)]
+    private static partial Regex SdkElement();
+
+    [GeneratedRegex(@"\bSdk\s*=\s*(?<q>[""'])(?<sdk>.*?)\k<q>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex SdkAttribute();
+
+    [GeneratedRegex(@"<\s*ProjectReference\b[^>]*?\bInclude\s*=\s*(?<q>[""'])(?<path>.*?)\k<q>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex ProjectReference();
+
+    // One relative or absolute path to a .csproj: no properties, item lists, wildcards, entities or separators
+    [GeneratedRegex(@"^[^$@%;*?&]+\.csproj$", RegexOptions.IgnoreCase)]
+    private static partial Regex PlainCsproj();
 
     /// <summary>A solution listing every project, so nothing QA wrote is left out.</summary>
     public static string GeneratedSolution(IEnumerable<string> projects)

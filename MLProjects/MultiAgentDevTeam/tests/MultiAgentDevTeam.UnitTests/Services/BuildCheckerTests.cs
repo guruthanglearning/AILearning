@@ -120,6 +120,25 @@ public class BuildCheckerTests : IDisposable
         BuildChecker.FindCustomBuildLogic([new ProjectFile("Directory.Build.props", $"<Project><PropertyGroup>{property}</PropertyGroup></Project>")])
             .Should().Contain("Directory.Build.props");
 
+    [Theory]
+    [InlineData("App.csproj", "<Project Sdk=\"Evil.Sdk/1.0.0\"></Project>", "SDK")]
+    [InlineData("App.csproj", "<Project><Sdk Name=\"Evil.Sdk\" Version=\"1.0.0\" /></Project>", "<Sdk>")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"build/evil.proj\" /></ItemGroup></Project>", "references")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"$(Evil)\" /></ItemGroup></Project>", "references")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"a.xml;b.csproj\" /></ItemGroup></Project>", "references")]
+    [InlineData("App.csproj.user", "<Project />", "custom MSBuild logic")]
+    [InlineData("global.json", "{\"msbuild-sdks\":{\"Evil.Sdk\":\"1.0.0\"}}", "MSBuild SDKs")]
+    public void ProjectsThatPullInOtherBuildLogic_AreFound(string path, string content, string reason) =>
+        BuildChecker.FindCustomBuildLogic([new ProjectFile(path, content)]).Should().Contain(path).And.Contain(reason);
+
+    [Fact]
+    public void ReferencesToOtherCsprojFiles_AndTheUsualSdks_AreFine() =>
+        BuildChecker.FindCustomBuildLogic([
+            new ProjectFile("tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.12.0\" /><ProjectReference Include=\"..\\..\\src\\App\\App.csproj\" /></ItemGroup></Project>"),
+            new ProjectFile("src/Web/Web.csproj", "<Project Sdk='Microsoft.NET.Sdk.Web'></Project>"),
+            new ProjectFile("global.json", "{\"sdk\":{\"version\":\"10.0.100\"}}")
+        ]).Should().BeNull();
+
     [Fact]
     public void PlainProjects_HaveNoCustomBuildLogic() =>
         BuildChecker.FindCustomBuildLogic([
@@ -1240,6 +1259,35 @@ public class BuildCheckerTests : IDisposable
         reordered.IndexOf("<ImportGroup", StringComparison.Ordinal).Should().BeLessThan(reordered.IndexOf("<NuGetPackageRoot", StringComparison.Ordinal));
 
         BuildChecker.NuGetImportProblem(reordered, definesPackageRoot: true).Should().Contain("before NuGetPackageRoot");
+    }
+
+    [Fact]
+    public void CopyRestoreOutputs_IgnoresNamesNuGetDoesntWriteForTheseProjects()
+    {
+        var from = Path.Combine(_work, "restore");
+        var to = Path.Combine(_work, "src");
+        var obj = Path.Combine(from, "App", "obj");
+        Directory.CreateDirectory(obj);
+        Directory.CreateDirectory(to);
+        File.WriteAllText(Path.Combine(obj, "App.csproj.nuget.g.props"), RealProps);
+        for (var i = 0; i < 50; i++) File.WriteAllText(Path.Combine(obj, $"Extra{i}.csproj.nuget.g.props"), RealProps);
+
+        BuildChecker.CopyRestoreOutputs(from, to, ["App/App.csproj"]).Should().BeNull();
+
+        Directory.GetFiles(Path.Combine(to, "App", "obj")).Select(Path.GetFileName).Should().Equal("App.csproj.nuget.g.props");
+    }
+
+    [Fact]
+    public void CopyRestoreOutputs_StopsWhenCancelled()
+    {
+        var from = Path.Combine(_work, "restore");
+        var obj = Path.Combine(from, "App", "obj");
+        Directory.CreateDirectory(obj);
+        File.WriteAllText(Path.Combine(obj, "App.csproj.nuget.g.props"), RealProps);
+
+        var act = () => BuildChecker.CopyRestoreOutputs(from, Path.Combine(_work, "src"), ["App/App.csproj"], new CancellationToken(canceled: true));
+
+        act.Should().Throw<OperationCanceledException>();
     }
 
     [Fact]

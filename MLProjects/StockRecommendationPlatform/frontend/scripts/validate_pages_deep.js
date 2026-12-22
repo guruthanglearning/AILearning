@@ -372,10 +372,16 @@ async function main() {
     const { ctx, page, errors } = await openPage(browser);
     try {
       await nav(page, '/value');
-      await page.waitForTimeout(3000);
-      const body = await page.locator('body').innerText();
-      if (/cheapness|f-score|all sectors/i.test(body)) pass('Value — page content present');
-      else fail('Value — page content present');
+      const allSectors = page.getByRole('button', { name: 'All Sectors', exact: true });
+      const errorBox = page.locator('p.text-red-400');
+      await Promise.race([
+        allSectors.waitFor({ state: 'visible', timeout: 20000 }),
+        errorBox.first().waitFor({ state: 'visible', timeout: 20000 }),
+      ]).catch(() => {});
+      if (await errorBox.count() && await errorBox.first().isVisible())
+        fail('Value — sector data loaded', (await errorBox.first().innerText()).slice(0, 80));
+      else if (await allSectors.isVisible()) pass('Value — sector data loaded');
+      else fail('Value — sector data loaded', 'sector tabs never appeared');
       if (corsErrors(errors).length) fail('Value — no CORS errors', corsErrors(errors)[0].slice(0,80));
       else pass('Value — no CORS errors');
     } catch (e) { fail('Value', e.message.slice(0, 80)); }

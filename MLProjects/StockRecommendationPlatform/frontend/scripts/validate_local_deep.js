@@ -206,7 +206,7 @@ async function main() {
     await ctx.close();
   }
 
-  // ── 8–14. Remaining pages ──────────────────────────────────────────────────
+  // ── 8–14. Simple pages ──────────────────────────────────────────────────
   const pages = [
     ['/portfolio',  'Portfolio',  /portfolio|position|holding|add/i],
     ['/history',    'History',    /history|analysis|symbol|recent|no.analysis/i],
@@ -215,8 +215,6 @@ async function main() {
     ['/logs',       'Logs',       /log|error|event|timestamp|no error|clear/i],
     ['/settings',   'Settings',   /setting|preference|portfolio|risk|model|save/i],
     ['/keys',       'API Keys',   /api key|create|generate|key|token|no key/i],
-    ['/value',      'Value',      /cheapness|f-score|all sectors/i],
-    ['/docs',       'Docs',       /documentation/i],
   ];
 
   for (let pi = 0; pi < pages.length; pi++) {
@@ -235,8 +233,48 @@ async function main() {
     await ctx.close();
   }
 
+  // ── 15. Value Screener ─────────────────────────────────────────────────────
+  console.log(`\n[${pages.length + 8}] Value Screener page`);
+  {
+    const { ctx, page, errors } = await openPage(browser);
+    try {
+      await nav(page, '/value');
+      const allSectors = page.getByRole('button', { name: 'All Sectors', exact: true });
+      const errorBox = page.locator('p.text-red-400');
+      await Promise.race([
+        allSectors.waitFor({ state: 'visible', timeout: 20000 }),
+        errorBox.first().waitFor({ state: 'visible', timeout: 20000 }),
+      ]).catch(() => {});
+      if (await errorBox.count() && await errorBox.first().isVisible())
+        fail('Value — sector data loaded', (await errorBox.first().innerText()).slice(0, 80));
+      else if (await allSectors.isVisible()) pass('Value — sector data loaded');
+      else fail('Value — sector data loaded', 'sector tabs never appeared');
+      if (corsErrors(errors).length) fail('Value — no CORS errors', corsErrors(errors)[0].slice(0,80));
+      else pass('Value — no CORS errors');
+    } catch (e) { fail('Value', e.message.slice(0, 80)); }
+    await ctx.close();
+  }
+
+  // ── 16. Docs ───────────────────────────────────────────────────────────────
+  console.log(`\n[${pages.length + 9}] Docs page`);
+  {
+    const { ctx, page, errors } = await openPage(browser);
+    try {
+      await nav(page, '/docs');
+      await page.waitForSelector('article', { timeout: 15000 });
+      const body = await page.locator('body').innerText();
+      const hasToc = body.includes('Table of Contents');
+      const hasMonitoring = body.includes('Monitoring');
+      if (hasToc && hasMonitoring) pass('Docs — README content loaded');
+      else fail('Docs — README content loaded', `toc=${hasToc} monitoring=${hasMonitoring}`);
+      if (corsErrors(errors).length) fail('Docs — no CORS errors', corsErrors(errors)[0].slice(0,80));
+      else pass('Docs — no CORS errors');
+    } catch (e) { fail('Docs', e.message.slice(0, 80)); }
+    await ctx.close();
+  }
+
   // ── API health ─────────────────────────────────────────────────────────────
-  console.log(`\n[${pages.length + 8}] API health check`);
+  console.log(`\n[${pages.length + 10}] API health check`);
   {
     const { ctx, page } = await openPage(browser);
     try {

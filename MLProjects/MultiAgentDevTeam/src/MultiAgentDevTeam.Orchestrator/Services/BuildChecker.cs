@@ -394,6 +394,23 @@ public partial class BuildChecker : IBuildChecker
         return !text.StartsWith('/') || AssetsRoots.Any(root => text.StartsWith(root, StringComparison.Ordinal));
     }
 
+    /// <summary>The first name that appears twice in one object, anywhere in <paramref name="element"/>, or null.</summary>
+    private static string? DuplicateProperty(JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var property in element.EnumerateObject())
+                    if (!names.Add(property.Name)) return property.Name;
+                return element.EnumerateObject().Select(p => DuplicateProperty(p.Value)).FirstOrDefault(d => d is not null);
+            case JsonValueKind.Array:
+                return element.EnumerateArray().Select(DuplicateProperty).FirstOrDefault(d => d is not null);
+            default:
+                return null;
+        }
+    }
+
     private static bool IsProjectLibrary(JsonElement library) =>
         library.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.GetString() == "project";
 
@@ -470,6 +487,9 @@ public partial class BuildChecker : IBuildChecker
             using var doc = JsonDocument.Parse(json);
             var rootElement = doc.RootElement;
             if (rootElement.ValueKind != JsonValueKind.Object) return "not a JSON object";
+            // The checks below read one occurrence of a name; a second could say something else
+            var duplicate = DuplicateProperty(rootElement);
+            if (duplicate is not null) return $"the property {duplicate} twice in one object";
             if (!rootElement.TryGetProperty("packageFolders", out var folders) || folders.ValueKind != JsonValueKind.Object
                 || folders.EnumerateObject().Select(f => f.Name).ToList() is not [ContainerPackageFolder])
                 return $"a package folder other than {ContainerPackageFolder}";
@@ -902,7 +922,7 @@ public partial class BuildChecker : IBuildChecker
                 ? single : null;
             var summaryOutcome = (string?)summary?.Attribute("outcome");
             if (counters is null || summaryOutcome is null || !CountersValid(counters)) consistent = false;
-            long reportFailed = 0;
+            long reportFailed = 0, reportSkipped = 0;
             if (counters is not null)
             {
                 // As the TRX logger writes them: a skipped test is in total but not in executed (notExecuted
@@ -919,7 +939,12 @@ public partial class BuildChecker : IBuildChecker
                 if (summaryOutcome == "Completed" == (f > 0)) consistent = false;
                 total += t; passed += p; failed += f; skipped += Math.Max(t - e, 0);
                 reportFailed = f;
+                reportSkipped = Math.Max(t - e, 0);
             }
+
+            // Nor may it list more skipped tests than its counters leave unexecuted
+            if (doc.Descendants(Trx + "UnitTestResult").Count(r => string.Equals((string?)r.Attribute("outcome"), "NotExecuted", StringComparison.OrdinalIgnoreCase)) > reportSkipped)
+                consistent = false;
 
             var failing = doc.Descendants(Trx + "UnitTestResult")
                 .Where(r => FailedOutcomes.Contains((string?)r.Attribute("outcome") ?? string.Empty, StringComparer.OrdinalIgnoreCase)).ToList();

@@ -970,6 +970,7 @@ public class BuildCheckerTests : IDisposable
     [InlineData("<ResultSummary outcome=\"Warning\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a summary the logger doesn't write for a pass")]
     [InlineData("<Results><UnitTestResult testName=\"T.Maybe\" outcome=\"Inconclusive\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "an inconclusive result the counters call a pass")]
     [InlineData("<Results><UnitTestResult testName=\"T.Never\" outcome=\"NotRunnable\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a not-runnable result the counters call a pass")]
+    [InlineData("<Results><UnitTestResult testName=\"T.Skip\" outcome=\"NotExecuted\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a skipped result the counters say ran")]
     [InlineData("<ResultSummary><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "no summary outcome")]
     [InlineData("<ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/><Counters total=\"1\" executed=\"1\" passed=\"0\" failed=\"1\"/></ResultSummary>", "two sets of counters")]
     [InlineData("<ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary><ResultSummary outcome=\"Failed\"/>", "two summaries")]
@@ -981,6 +982,21 @@ public class BuildCheckerTests : IDisposable
         File.WriteAllText(Path.Combine(folder, "r.trx"), $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\">{body}</TestRun>");
 
         BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse(what);
+    }
+
+    [Fact]
+    public void ParseTestResults_ASkipTheCountersLeaveUnexecuted_IsConsistent()
+    {
+        // As a real xUnit [Fact(Skip)] is written: in total, not in executed, with a NotExecuted result
+        var folder = Path.Combine(_work, "skip");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results><UnitTestResult testName=\"T.Ok\" outcome=\"Passed\"/><UnitTestResult testName=\"T.Skip\" outcome=\"NotExecuted\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"2\" executed=\"1\" passed=\"1\" failed=\"0\" notExecuted=\"0\"/></ResultSummary></TestRun>");
+
+        var counts = BuildChecker.ParseTestResults(folder);
+
+        counts.Consistent.Should().BeTrue();
+        counts.Skipped.Should().Be(1);
     }
 
     [Fact]
@@ -1187,6 +1203,8 @@ public class BuildCheckerTests : IDisposable
     [InlineData("""{"libraries":{"x/1":{"type":"package","path":"x/1","sha512":"/6IgWhFml9eVnMWpnLHi7NzZQdZxiEnTlmHRZpq8Ki8vCkODW3/p9t3t+hsHWEhpLhwbHKOgL4cQ4ABZ2At1pg==","msbuildProject":"../../evil.csproj"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"libraries":{"x/1":{"type":"package","path":"x/1"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"libraries":{"x/1":{"type":"package","path":"x/1","sha512":7}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../src/G/evil/../../../../etc/x","path":"../../src/G/G.csproj"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"project":{"restore":{"packagesPath":"/src/","packagesPath":"/root/.nuget/packages/"}}}""")]
     public void AssetsProblem_RejectsOtherPackageFoldersAndPaths(string json)
     {
         BuildChecker.AssetsProblem(RealAssets, "tests/G.Tests").Should().BeNull();

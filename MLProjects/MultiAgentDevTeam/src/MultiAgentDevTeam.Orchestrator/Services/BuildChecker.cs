@@ -179,14 +179,16 @@ public partial class BuildChecker : IBuildChecker
             // it can't change the code that's built and tested or leave reports for the test phase
             var restoreSrc = Path.Combine(root, "restore");
             var restoreOut = Path.Combine(root, "restore-out");
-            foreach (var dir in new[] { src, check, outDir, restoreSrc, restoreOut }) Directory.CreateDirectory(dir);
+            // The build writes to its own out folder: reports its code leaves there never reach the test phase's
+            var buildOut = Path.Combine(root, "build-out");
+            foreach (var dir in new[] { src, check, outDir, restoreSrc, restoreOut, buildOut }) Directory.CreateDirectory(dir);
             await ProjectWriter.WriteFilesAsync(src, files, ct);
             await ProjectWriter.WriteFilesAsync(restoreSrc, files, ct);
             await WriteLfAsync(Path.Combine(check, SolutionName), GeneratedSolution(projects), ct);
             await WriteLfAsync(Path.Combine(check, "restore.sh"), RestoreScript.Replace("{source}", _options.PackageSource), ct);
             await WriteLfAsync(Path.Combine(check, "build.sh"), BuildScript, ct);
             await WriteLfAsync(Path.Combine(check, "test.sh"), TestScript, ct);
-            OpenToContainer(root, [restoreSrc, restoreOut, src, outDir], [check]);
+            OpenToContainer(root, [restoreSrc, restoreOut, src, outDir, buildOut], [check]);
 
             var restore = await RunContainerAsync(daemon, packages, sessionId, attempt, "restore", ct);
             var result = ReadRestore(restoreOut, restore);
@@ -197,7 +199,7 @@ public partial class BuildChecker : IBuildChecker
                     return BuildCheckResult.Skipped($"{untrusted}, so the project wasn't built") with { Target = SolutionName, Duration = stopwatch.Elapsed };
                 OpenToContainer(root, [src], []);
                 var build = await RunContainerAsync(daemon, packages, sessionId, attempt, "build", ct);
-                result = ReadBuild(outDir, build);
+                result = ReadBuild(buildOut, build);
                 if (result is null)
                 {
                     var test = await RunContainerAsync(daemon, packages, sessionId, attempt, "test", ct);
@@ -894,7 +896,8 @@ public partial class BuildChecker : IBuildChecker
     /// <summary>
     /// The <c>docker run</c> arguments for one phase. <c>--mount</c> rather than <c>-v</c>: a missing source
     /// folder is an error instead of a new empty folder. Only restore has network or writable packages, and it
-    /// works on its own copy of the project (restore/, restore-out/), never on what's built and tested.
+    /// works on its own copy of the project (restore/, restore-out/), never on what's built and tested. Each phase
+    /// has its own out folder (restore-out/, build-out/, out/), so only the test run's reports are read as test results.
     /// </summary>
     public List<string> ContainerArguments(string name, string daemonFolder, string packagesVolume, string phase)
     {
@@ -906,7 +909,7 @@ public partial class BuildChecker : IBuildChecker
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--mount", $"type=bind,source={JoinDaemon(daemonFolder, restore ? "restore" : "src")},target=/src",
             "--mount", $"type=bind,source={JoinDaemon(daemonFolder, "check")},target=/check,readonly",
-            "--mount", $"type=bind,source={JoinDaemon(daemonFolder, restore ? "restore-out" : "out")},target=/out",
+            "--mount", $"type=bind,source={JoinDaemon(daemonFolder, phase switch { "restore" => "restore-out", "build" => "build-out", _ => "out" })},target=/out",
             "--mount", $"type=volume,source={packagesVolume},target=/root/.nuget/packages{(restore ? "" : ",readonly")}",
             "-e", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "-e", "DOTNET_NOLOGO=1", "-e", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1"
         };
@@ -1059,9 +1062,12 @@ public partial class BuildChecker : IBuildChecker
             return new BuildCheckResult { Status = status, Reason = $"{phase} didn't finish within {_options.TimeoutSeconds}s" };
         if (container.ExitCode == 137)
             return new BuildCheckResult { Status = status, Reason = $"{phase} was killed, most likely out of memory (limit {_options.Memory})" };
-        // 125-127: docker couldn't create or start the container, so nothing was built
+        // 125-127: docker couldn't create or start the container. Before the tests nothing was built, so the check
+        // didn't run; once the build has passed, its verdict stands and the tests are what never ran
         if (container.StartFailed || container.ExitCode is 125 or 126 or 127)
-            return BuildCheckResult.Skipped($"the build container didn't run ({ContainerExitText(container)})");
+            return testsStarted
+                ? new BuildCheckResult { Status = BuildCheckStatus.TestsFailed, Reason = $"the build succeeded, but the test container didn't run ({ContainerExitText(container)})" }
+                : BuildCheckResult.Skipped($"the build container didn't run ({ContainerExitText(container)})");
         return new BuildCheckResult { Status = status, Reason = $"{phase} ended unexpectedly ({ContainerExitText(container)})" };
     }
 

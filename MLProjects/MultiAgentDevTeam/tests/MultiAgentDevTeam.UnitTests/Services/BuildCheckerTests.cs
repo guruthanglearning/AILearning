@@ -437,6 +437,45 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public async Task ReportsTheBuildLeaves_AreNotReadAsTestResults()
+    {
+        // Code run by the build plants a passing report; the test run then finds no tests
+        string? buildOut = null;
+        _runner.Container = (phase, outDir) =>
+        {
+            if (phase == "build")
+            {
+                buildOut = outDir;
+                WriteTrx(Path.Combine(outDir, "tests"), total: 1, passed: 1, failed: 0, failures: []);
+                WriteCobertura(Path.Combine(outDir, "tests", "guid"), [("App.cs", 1, 1)]);
+            }
+            return new ProcessResult(0, "");
+        };
+
+        var result = await Check(Checker(), tests: Tests);
+
+        Path.GetFileName(buildOut).Should().Be("build-out");
+        result.Status.Should().Be(BuildCheckStatus.TestsFailed);
+        result.Reason.Should().Contain("no test was found");
+        result.CoveragePercent.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(125, false)]
+    [InlineData(126, false)]
+    [InlineData(127, false)]
+    [InlineData(-1, true)]
+    public async Task ATestContainerThatDoesntStart_KeepsTheBuildsVerdict(int exitCode, bool startFailed)
+    {
+        _runner.Container = Container.Restored(_ => new ProcessResult(exitCode, "docker: Error response from daemon", StartFailed: startFailed));
+
+        var result = await Check(Checker(), tests: Tests);
+
+        result.Status.Should().Be(BuildCheckStatus.TestsFailed);
+        result.Reason.Should().Contain("the build succeeded, but the test container didn't run");
+    }
+
+    [Fact]
     public async Task AllTestsSkipped_FailsWhenQaWroteATestProject()
     {
         _runner.Container = Container.Restored(outDir =>
@@ -655,6 +694,8 @@ public class BuildCheckerTests : IDisposable
         var test = Checker().ContainerArguments("n", "/w/abc", "pkgs", "test");
 
         restore.Should().Contain("type=bind,source=/w/abc/restore,target=/src").And.Contain("type=bind,source=/w/abc/restore-out,target=/out");
+        Checker().ContainerArguments("n", "/w/abc", "pkgs", "build").Should()
+            .Contain("type=bind,source=/w/abc/src,target=/src").And.Contain("type=bind,source=/w/abc/build-out,target=/out");
         test.Should().Contain("type=bind,source=/w/abc/src,target=/src").And.Contain("type=bind,source=/w/abc/out,target=/out");
     }
 

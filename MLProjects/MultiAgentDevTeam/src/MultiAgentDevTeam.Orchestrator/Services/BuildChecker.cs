@@ -1161,7 +1161,7 @@ public partial class BuildChecker : IBuildChecker
                 if (e > t || p + f != e || Count(counters, "notExecuted") > t - e) consistent = false;
                 // The logger's summary is Completed when nothing failed and Failed otherwise: a summary that
                 // disagrees with the counters is a report that contradicts itself
-                if (summaryOutcome == "Completed" == (f > 0)) consistent = false;
+                if (summaryOutcome != (f > 0 ? "Failed" : "Completed")) consistent = false;
                 total += t; passed += p; failed += f; skipped += Math.Max(t - e, 0);
                 reportPassed = p;
                 reportFailed = f;

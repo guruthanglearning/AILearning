@@ -1103,6 +1103,8 @@ public class BuildCheckerTests : IDisposable
     [InlineData("<ResultSummary outcome=\"Failed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a failed summary with passing counters")]
     [InlineData("<ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"0\" failed=\"1\"/></ResultSummary>", "a completed summary with a failure")]
     [InlineData("<ResultSummary outcome=\"Warning\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a summary the logger doesn't write for a pass")]
+    [InlineData("<ResultSummary outcome=\"Bogus\"><Counters total=\"1\" executed=\"1\" passed=\"0\" failed=\"1\"/></ResultSummary>", "a summary the logger doesn't write for a failure")]
+    [InlineData("<ResultSummary outcome=\"failed\"><Counters total=\"1\" executed=\"1\" passed=\"0\" failed=\"1\"/></ResultSummary>", "a failure summary not in the logger's casing")]
     [InlineData("<Results><UnitTestResult testName=\"T.Maybe\" outcome=\"Inconclusive\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "an inconclusive result the counters call a pass")]
     [InlineData("<Results><UnitTestResult testName=\"T.Never\" outcome=\"NotRunnable\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a not-runnable result the counters call a pass")]
     [InlineData("<Results><UnitTestResult testName=\"T.A\" outcome=\"Passed\"/><UnitTestResult testName=\"T.B\" outcome=\"Passed\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "more passing results than the counters count")]
@@ -1220,10 +1222,11 @@ public class BuildCheckerTests : IDisposable
     [InlineData("total=\"2\" executed=\"1\" passed=\"1\" notExecuted=\"2\"")]
     public void ParseTestResults_AnExecutedCountThatDoesntFit_IsInconsistent(string attributes)
     {
+        // Otherwise valid: the summary outcome the logger writes for a pass, so only the counters can fail it
         var folder = Path.Combine(_work, "executed");
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "r.trx"),
-            $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters {attributes}/></ResultSummary></TestRun>");
+            $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary outcome=\"Completed\"><Counters {attributes}/></ResultSummary></TestRun>");
 
         BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
     }
@@ -1240,17 +1243,29 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Theory]
-    [InlineData("total=\"1\" passed=\"1\" failed=\"oops\"")]
-    [InlineData("total=\"1\" passed=\"1\" inconclusive=\"-1\"")]
-    [InlineData("passed=\"1\"")]
+    [InlineData("total=\"1\" executed=\"1\" passed=\"1\" failed=\"oops\"")]
+    [InlineData("total=\"1\" executed=\"1\" passed=\"1\" inconclusive=\"-1\"")]
+    [InlineData("executed=\"1\" passed=\"1\"")]
     public void ParseTestResults_MalformedCounters_AreInconsistent(string attributes)
     {
         var folder = Path.Combine(_work, "malformed");
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "r.trx"),
-            $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters {attributes}/></ResultSummary></TestRun>");
+            $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary outcome=\"Completed\"><Counters {attributes}/></ResultSummary></TestRun>");
 
         BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
+    }
+
+    [Fact]
+    public void ParseTestResults_TheCounterFixturesBase_IsConsistent()
+    {
+        // The report the two theories above break one rule at a time: valid as it stands
+        var folder = Path.Combine(_work, "base");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\"/></ResultSummary></TestRun>");
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeTrue();
     }
 
     [Fact]

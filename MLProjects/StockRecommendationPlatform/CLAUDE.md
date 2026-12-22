@@ -47,7 +47,7 @@ Copy-Item k8s\secret.yaml.example k8s\secret.yaml   # fill in real keys — giti
 kubectl apply -f k8s\secret.yaml
 kubectl apply -k k8s\
 ```
-Frontend: `localhost:30300`. Backend docs: `localhost:30810/docs`.
+Docker Desktop: `http://app.stockresearch.local` and `http://api.stockresearch.local` (ingress). kind: frontend `localhost:30300`, backend docs `localhost:30810/docs` (on this machine those NodePorts reach kind, not Docker Desktop; see the gotcha below).
 
 **Port schemes differ by environment on purpose** — local dev is 8024/3001, Docker Compose is 8010/3010 behind nginx on 8080, Kubernetes is NodePorts 30810/30300. Don't assume one applies elsewhere.
 
@@ -55,14 +55,17 @@ Frontend: `localhost:30300`. Backend docs: `localhost:30810/docs`.
 
 ### Validate every page after any change
 After any frontend or backend change, check that **all pages** work, not just the one you changed, and fix failures before reporting done. A layout change once broke data loading on an unrelated page. If you add pages or checks, update the scripts too.
+
+The scripts exit 0 even when checks fail, so read the printed summary and confirm zero failures. They also don't cover every page yet: `validate_pages_deep.js` skips `/value`, and `validate_local_deep.js` skips `/value` and `/docs`, so check those pages by hand (Playwright with `channel="msedge"`).
 - Docker: `node frontend/scripts/validate_pages_deep.js` (targets `http://stockresearch.local:8080`)
 - Local dev: `node frontend/scripts/validate_local_deep.js` (targets `http://localhost:3001`)
 
 ### Deploy to Kubernetes after every merged PR
-1. From `main`, run `.\k8s\build.ps1`, then roll out to **both** clusters:
+1. From `main`, run `.\k8s\build.ps1`. If the PR changed anything under `k8s\`, apply it to both clusters first (`kubectl --context <ctx> apply -k k8s\`). Then roll out to **both** clusters:
    - Docker Desktop: `kubectl --context docker-desktop -n stockresearch rollout restart deploy/backend deploy/frontend`
    - kind: `kind load docker-image stockresearch-backend:latest stockresearch-frontend:k8s --name stockresearch`, then the same rollout restart with `--context kind-stockresearch`.
-2. Verify: `rollout status` succeeds with new pods Running; the changed API routes return correct data (Docker Desktop via `http://api.stockresearch.local`, kind via `http://localhost:30810`); changed UI pages return 200 with no console errors (Playwright with `channel="msedge"`).
+2. Verify: `rollout status` succeeds with new pods Running; the changed API routes return correct data on each cluster's backend (Docker Desktop via `http://api.stockresearch.local`, kind via `http://localhost:30810`); changed UI pages return 200 with no console errors (Playwright with `channel="msedge"`).
+   - The frontend image has `NEXT_PUBLIC_API_URL=http://api.stockresearch.local` baked in at build time, so the kind UI on `localhost:30300` calls the **Docker Desktop** backend. A kind UI check only proves the kind frontend renders; verify the kind backend through its API on `localhost:30810`.
 3. Open the changed page from the Docker Desktop ingress in Edge, `http://app.stockresearch.local/<page>`, and report the result for each cluster.
 
 Gotcha: `localhost:30300` and `localhost:30810` are held by wslrelay and reach the **kind** cluster, not Docker Desktop. If kind still runs an old image, they serve stale code or 404.

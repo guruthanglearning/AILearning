@@ -51,6 +51,27 @@ Frontend: `localhost:30300`. Backend docs: `localhost:30810/docs`.
 
 **Port schemes differ by environment on purpose** — local dev is 8024/3001, Docker Compose is 8010/3010 behind nginx on 8080, Kubernetes is NodePorts 30810/30300. Don't assume one applies elsewhere.
 
+## Validate, deploy and open after changes
+
+### Validate every page after any change
+After any frontend or backend change, check that **all pages** work, not just the one you changed, and fix failures before reporting done. A layout change once broke data loading on an unrelated page. If you add pages or checks, update the scripts too.
+- Docker: `node frontend/scripts/validate_pages_deep.js` (targets `http://stockresearch.local:8080`)
+- Local dev: `node frontend/scripts/validate_local_deep.js` (targets `http://localhost:3001`)
+
+### Deploy to Kubernetes after every merged PR
+1. From `main`, run `.\k8s\build.ps1`, then roll out to **both** clusters:
+   - Docker Desktop: `kubectl --context docker-desktop -n stockresearch rollout restart deploy/backend deploy/frontend`
+   - kind: `kind load docker-image stockresearch-backend:latest stockresearch-frontend:k8s --name stockresearch`, then the same rollout restart with `--context kind-stockresearch`.
+2. Verify: `rollout status` succeeds with new pods Running; the changed API routes return correct data (Docker Desktop via `http://api.stockresearch.local`, kind via `http://localhost:30810`); changed UI pages return 200 with no console errors (Playwright with `channel="msedge"`).
+3. Open the changed page from the Docker Desktop ingress in Edge, `http://app.stockresearch.local/<page>`, and report the result for each cluster.
+
+Gotcha: `localhost:30300` and `localhost:30810` are held by wslrelay and reach the **kind** cluster, not Docker Desktop. If kind still runs an old image, they serve stale code or 404.
+
+### Which URL to open in Edge
+- "Open from Docker": `http://stockresearch.local:8080`
+- "Open from local": `http://localhost:3001` (backend `http://localhost:8024`; check the `launch.ps1` output if unsure)
+- Kubernetes (Docker Desktop): `http://app.stockresearch.local`
+
 ## Architecture
 
 **Request flow:** rate limiter (slowapi) → `Supervisor.stream_analysis()` (`app/supervisor.py`) fires all 7 agents concurrently via `asyncio.create_task` × 7; `asyncio.wait(FIRST_COMPLETED)` emits an SSE `agent_done` event as each agent finishes individually, not batched → once all 7 complete, `decision_support.py`'s `build_decision_aids()` scores stock-vs-options → the result plus **6 of the 7** agent outputs (`market_data`, `fundamentals`, `technicals`, `options`, `risk_pro`, `sentiment_ml` — `financials` is computed and displayed/persisted but is *not* passed into `get_claude_verdict()`) are fed as structured context to a Claude LLM call → `_validate_strike_guidance()` in `supervisor.py` cross-checks the LLM's proposed options strikes against real chain data before trusting them, stamping `chain_validated` → persisted to Postgres (one `analysis_run` row + one `agent_artifact` row per agent) → final SSE `verdict` + `done` events. Note: the analysis endpoints (`/v1/analysis/run`, `/v1/analysis/stream/{symbol}`) are rate-limited only, not `X-API-Key`-gated — API-key auth (`get_current_key` in `app/auth.py`, SHA-256 hash via `hashlib`, not bcrypt) is enforced on the `watchlists`, `alerts`, `portfolio`, and `settings` routers, and on the `auth` router's list/revoke endpoints — `POST /v1/auth/keys` (key creation) is deliberately unauthenticated instead.

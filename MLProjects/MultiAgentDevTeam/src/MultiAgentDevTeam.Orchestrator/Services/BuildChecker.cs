@@ -91,6 +91,12 @@ public partial class BuildChecker : IBuildChecker
     private readonly IProcessRunner _runner;
     private readonly ILogger<BuildChecker> _logger;
 
+    /// <summary>
+    /// A check's work folder name, from the session and attempt: a fresh GUID in it means nobody can predict it.
+    /// Settable so tests can name the folder.
+    /// </summary>
+    public Func<Guid, int, string> WorkFolderName { get; set; } = (sessionId, attempt) => $"{sessionId:N}-{attempt}-{Guid.NewGuid():N}";
+
     public BuildChecker(IOptions<AgentConfiguration> config, IProcessRunner runner, ILogger<BuildChecker> logger)
     {
         _options = config.Value.BuildCheck;
@@ -129,7 +135,7 @@ public partial class BuildChecker : IBuildChecker
             || source.Scheme is not ("https" or "http") || _options.PackageSource.Contains('\''))
             return BuildCheckResult.Skipped($"BuildCheck:PackageSource '{_options.PackageSource}' isn't an http(s) URL");
 
-        var name = $"{sessionId:N}-{attempt}-{Guid.NewGuid():N}";
+        var name = WorkFolderName(sessionId, attempt);
         var folders = WorkFolders(name);
         if (folders is null)
             return BuildCheckResult.Skipped("the build work folder isn't reachable from this service and from Docker");
@@ -138,6 +144,8 @@ public partial class BuildChecker : IBuildChecker
         var packages = $"madt-build-pkgs-{Guid.NewGuid():N}";
 
         var stopwatch = Stopwatch.StartNew();
+        // Only a folder this check created is deleted afterwards: one that was already there isn't ours
+        var created = false;
         try
         {
             var root = Path.GetFullPath(local);
@@ -150,6 +158,7 @@ public partial class BuildChecker : IBuildChecker
             var restoreOut = Path.Combine(root, "restore-out");
             // Owner-only before anything is written, so no other host user can read the project while it's staged
             CreateOwnerOnly(root);
+            created = true;
             foreach (var dir in new[] { src, check, outDir, restoreSrc, restoreOut }) Directory.CreateDirectory(dir);
             await ProjectWriter.WriteFilesAsync(src, files, ct);
             await ProjectWriter.WriteFilesAsync(restoreSrc, files, ct);
@@ -180,7 +189,7 @@ public partial class BuildChecker : IBuildChecker
         finally
         {
             await RemoveVolumeAsync(packages);
-            if (!_options.KeepWorkFolders) TryDelete(local);
+            if (created && !_options.KeepWorkFolders) TryDelete(local);
         }
     }
 

@@ -1065,6 +1065,23 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public async Task AWorkFolderThatsAlreadyThere_IsRefused_AndLeftAsItWas()
+    {
+        var checker = Checker();
+        checker.WorkFolderName = (_, _) => "planted";
+        var planted = Path.Combine(_work, "planted");
+        Directory.CreateDirectory(planted);
+        File.WriteAllText(Path.Combine(planted, "keep.txt"), "someone else's");
+
+        var result = await Check(checker);
+
+        result.Status.Should().Be(BuildCheckStatus.Skipped);
+        result.Reason.Should().Contain("already exists");
+        File.ReadAllText(Path.Combine(planted, "keep.txt")).Should().Be("someone else's", "a folder the check didn't create isn't deleted");
+        _runner.Phases.Should().BeEmpty();
+    }
+
+    [Fact]
     public void CreateOwnerOnly_RefusesAFolderThatsAlreadyThere()
     {
         var root = Path.Combine(_work, "planted");

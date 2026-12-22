@@ -54,6 +54,12 @@ public partial class BuildChecker : IBuildChecker
 
     private const int MaxReports = 100;
 
+    /// <summary>
+    /// XML nodes (elements, attributes, text) in one report: counted while streaming, before the report is
+    /// loaded, so millions of tiny elements within the byte limit can't blow up the orchestrator's memory.
+    /// </summary>
+    public const int MaxReportNodes = 2_000_000;
+
     /// <summary>All the reports of one check together; beyond it the rest are ignored.</summary>
     public const long MaxTotalReportBytes = 128L * 1024 * 1024;
 
@@ -148,6 +154,10 @@ public partial class BuildChecker : IBuildChecker
         var created = false;
         try
         {
+            // Created first, owner-only, before anything is written, so no other host user can read the project
+            // while it's staged; and created exclusively where the folder is the default one
+            (local, daemon) = CreateWorkFolder(local, daemon);
+            created = true;
             var root = Path.GetFullPath(local);
             var src = Path.Combine(root, "src");
             var check = Path.Combine(root, "check");
@@ -156,9 +166,6 @@ public partial class BuildChecker : IBuildChecker
             // it can't change the code that's built and tested or leave reports for the test phase
             var restoreSrc = Path.Combine(root, "restore");
             var restoreOut = Path.Combine(root, "restore-out");
-            // Owner-only before anything is written, so no other host user can read the project while it's staged
-            CreateOwnerOnly(root);
-            created = true;
             foreach (var dir in new[] { src, check, outDir, restoreSrc, restoreOut }) Directory.CreateDirectory(dir);
             await ProjectWriter.WriteFilesAsync(src, files, ct);
             await ProjectWriter.WriteFilesAsync(restoreSrc, files, ct);
@@ -218,6 +225,24 @@ public partial class BuildChecker : IBuildChecker
         {
             // A drive without Unix modes (a Windows drive seen from a container) needs none of this
         }
+    }
+
+    /// <summary>
+    /// Creates the work folder and returns it, as this process and the Docker daemon reach it. The default
+    /// (the service on the host, no WorkRoot) is created by the OS exclusively, under the requested name plus a
+    /// random suffix, and owner-only on Linux/macOS (<see cref="Directory.CreateTempSubdirectory"/>, mkdtemp):
+    /// nothing anyone made first can be taken for it. A configured or shared-drive root, which the service's
+    /// user alone should be able to change, goes through <see cref="CreateOwnerOnly"/>.
+    /// </summary>
+    public (string Local, string Daemon) CreateWorkFolder(string local, string daemon)
+    {
+        if (string.IsNullOrWhiteSpace(_options.WorkRoot) && string.IsNullOrEmpty(_output.HostDrivesPath))
+        {
+            var created = Directory.CreateTempSubdirectory(Path.GetFileName(local) + "-").FullName;
+            return (created, created);
+        }
+        CreateOwnerOnly(local);
+        return (local, daemon);
     }
 
     /// <summary>
@@ -1159,8 +1184,13 @@ public partial class BuildChecker : IBuildChecker
             XDocument? doc;
             try
             {
-                using var reader = XmlReader.Create(file, settings);
-                doc = XDocument.Load(reader);
+                // Too many nodes to load is a report that couldn't be read
+                doc = null;
+                if (WithinNodeLimit(file, settings))
+                {
+                    using var reader = XmlReader.Create(file, settings);
+                    doc = XDocument.Load(reader);
+                }
             }
             catch (Exception ex) when (ex is XmlException or IOException or UnauthorizedAccessException)
             {
@@ -1168,6 +1198,16 @@ public partial class BuildChecker : IBuildChecker
             }
             yield return doc;
         }
+    }
+
+    /// <summary>Streams through a report counting its nodes, in constant memory, up to <see cref="MaxReportNodes"/>.</summary>
+    private static bool WithinNodeLimit(string file, XmlReaderSettings settings)
+    {
+        using var reader = XmlReader.Create(file, settings);
+        long nodes = 0;
+        while (reader.Read())
+            if ((nodes += 1 + reader.AttributeCount) > MaxReportNodes) return false;
+        return true;
     }
 
     /// <summary>

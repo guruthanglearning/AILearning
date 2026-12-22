@@ -1082,6 +1082,45 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public void CreateWorkFolder_ByDefault_IsCreatedExclusivelyWithAFreshName()
+    {
+        var checker = Checker(o => o.WorkRoot = "");
+        var (requested, _) = checker.WorkFolders("abc")!.Value;
+        string? first = null, second = null;
+        try
+        {
+            (first, var daemon) = checker.CreateWorkFolder(requested, requested);
+            (second, _) = checker.CreateWorkFolder(requested, requested);
+
+            Path.GetFileName(first).Should().StartWith("madt-build-abc-");
+            daemon.Should().Be(first);
+            second.Should().NotBe(first, "each call creates a folder of its own, never one that's there already");
+            if (!OperatingSystem.IsWindows())
+                File.GetUnixFileMode(first).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        finally
+        {
+            foreach (var dir in new[] { first, second }.OfType<string>()) Directory.Delete(dir);
+        }
+    }
+
+    [Fact]
+    public void ParseTestResults_AReportWithTooManyNodes_IsInconsistent()
+    {
+        var folder = Path.Combine(_work, "nodes");
+        WriteTrx(folder, 1, 1, 0, [], file: "ok.trx");
+        var flood = new System.Text.StringBuilder("<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>");
+        for (var i = 0; i <= BuildChecker.MaxReportNodes; i++) flood.Append("<a/>");
+        flood.Append("</Results></TestRun>");
+        File.WriteAllText(Path.Combine(folder, "flood.trx"), flood.ToString());
+
+        var counts = BuildChecker.ParseTestResults(folder);
+
+        counts.Total.Should().Be(1);
+        counts.Consistent.Should().BeFalse("a report too big to load may hide a failure");
+    }
+
+    [Fact]
     public void CreateOwnerOnly_RefusesAFolderThatsAlreadyThere()
     {
         var root = Path.Combine(_work, "planted");

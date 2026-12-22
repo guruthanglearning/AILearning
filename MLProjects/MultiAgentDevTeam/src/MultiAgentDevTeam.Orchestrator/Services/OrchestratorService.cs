@@ -247,8 +247,10 @@ public class OrchestratorService : IOrchestratorService
             // outlives a revision that couldn't be checked): its inputs and attempt number are the current ones
             BuildCheckResult? latestCheck = null;
             var buildHistory = new List<string>();
+            // Once QA has given a test project, every later check of this run must run tests, even if a revision dropped it
+            var testsExpected = new StrongBox<bool>();
             if (_buildChecker is not null && !ShouldSkip(request, "build") && store.Has(ArtifactType.SourceCode))
-                (build, latestCheck) = await RunBuildCheckAsync(request, store, usage, buildHistory, log, progress, ct);
+                (build, latestCheck) = await RunBuildCheckAsync(request, store, usage, buildHistory, testsExpected, log, progress, ct);
 
             // ── Phase 5: DevOps ────────────────────────────────────────────────
             if (!ShouldSkip(request, "devops"))
@@ -268,7 +270,7 @@ public class OrchestratorService : IOrchestratorService
                 && BuildChecker.Fingerprint(request.Requirement, Contents(store)) != checkedInputs)
             {
                 await Report(log, progress, "🔨 DevOps changed build files, so the final project is checked again", ct);
-                var recheck = await CheckAsync(request, store, latestCheck.Attempt + 1, log, progress, ct);
+                var recheck = await CheckAsync(request, store, latestCheck.Attempt + 1, testsExpected, log, progress, ct);
                 buildHistory.Add(recheck.Summary());
                 build = Settle(build, recheck, "The final project, with DevOps's files, couldn't be checked again");
                 SaveBuildReport(store, build, buildHistory);
@@ -472,7 +474,7 @@ public class OrchestratorService : IOrchestratorService
     /// <summary>The build check with its fix rounds: the result that stands, and the newest check attempted.</summary>
     private async Task<(BuildCheckResult Result, BuildCheckResult Latest)> RunBuildCheckAsync(
         OrchestratorRequest request, ArtifactStore store, List<TokenUsage> usage, List<string> history,
-        List<string> log, ChannelWriter<string> progress, CancellationToken ct)
+        StrongBox<bool> testsExpected, List<string> log, ChannelWriter<string> progress, CancellationToken ct)
     {
         // A request can lower the server's budget but not raise it: each round is a paid Developer call
         var budget = Math.Max(0, _config.BuildCheck.MaxFixAttempts);
@@ -482,7 +484,7 @@ public class OrchestratorService : IOrchestratorService
 
         for (var attempt = 1; ; attempt++)
         {
-            check = await CheckAsync(request, store, attempt, log, progress, ct);
+            check = await CheckAsync(request, store, attempt, testsExpected, log, progress, ct);
             history.Add(check.Summary());
             // A revision that couldn't be checked doesn't wipe out the failure before it
             result = result is null ? check : Settle(result, check, "The revised code couldn't be checked");
@@ -528,11 +530,30 @@ public class OrchestratorService : IOrchestratorService
     }
 
     private async Task<BuildCheckResult> CheckAsync(
-        OrchestratorRequest request, ArtifactStore store, int attempt, List<string> log, ChannelWriter<string> progress, CancellationToken ct)
+        OrchestratorRequest request, ArtifactStore store, int attempt, StrongBox<bool> testsExpected,
+        List<string> log, ChannelWriter<string> progress, CancellationToken ct)
     {
         var result = await _buildChecker!.CheckAsync(request.Requirement, store.SessionId, attempt, Contents(store),
             message => Report(log, progress, message, ct), ct);
+        result = HoldToEarlierTests(result, testsExpected);
         await Report(log, progress, result.Summary(), ct);
+        return result;
+    }
+
+    /// <summary>
+    /// A check of a revision that dropped QA's test project can't pass with no tests run: once any check of the
+    /// run expected tests, every later one does too. <paramref name="testsExpected"/> carries that across the run.
+    /// </summary>
+    public static BuildCheckResult HoldToEarlierTests(BuildCheckResult result, StrongBox<bool> testsExpected)
+    {
+        if (result.TestsExpected) testsExpected.Value = true;
+        else if (testsExpected.Value && result.Status == BuildCheckStatus.Passed && result.TestsExecuted == 0)
+            return result with
+            {
+                Status = BuildCheckStatus.TestsFailed,
+                TestsExpected = true,
+                Reason = "no tests ran: an earlier version had QA's test project, and this one doesn't"
+            };
         return result;
     }
 

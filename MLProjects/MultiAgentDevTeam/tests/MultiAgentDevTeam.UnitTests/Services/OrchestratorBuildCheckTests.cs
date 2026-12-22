@@ -2,6 +2,7 @@ using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
+using System.Runtime.CompilerServices;
 using MultiAgentDevTeam.Orchestrator.Services;
 using MultiAgentDevTeam.Shared.Configuration;
 using MultiAgentDevTeam.Shared.Interfaces;
@@ -395,6 +396,35 @@ public class OrchestratorBuildCheckTests
         await Build(maxFixes: 0).RunAsync(Request());
 
         _verifier!.Context["BuildCheck"].Should().Contain("## Failing tests (1 of 2)").And.Contain("GreetingTests.Prints");
+    }
+
+    [Fact]
+    public async Task ARevisionThatDropsTheTestProject_CantPassWithoutTests()
+    {
+        // QA's tests fail; the next version has no test project and so runs no tests
+        _checks.Enqueue(TestFailure with { TestsExpected = true });
+        _checks.Enqueue(new BuildCheckResult { Status = BuildCheckStatus.Passed });
+
+        var response = await Build().RunAsync(Request(maxFixes: 1));
+
+        _attempts.Should().Equal(1, 2);
+        response.BuildCheck!.Status.Should().Be(BuildCheckStatus.TestsFailed);
+        response.BuildCheck.Reason.Should().Contain("an earlier version had QA's test project");
+        response.Requirements.Should().Contain(r => r.Kind == RequirementKind.Test && r.Status == RequirementStatus.Failed);
+    }
+
+    [Fact]
+    public void HoldToEarlierTests_OnlyChangesAPassWithNoTestsAfterTestsWereExpected()
+    {
+        var expected = new StrongBox<bool>();
+        var noTests = new BuildCheckResult { Status = BuildCheckStatus.Passed };
+
+        OrchestratorService.HoldToEarlierTests(noTests, expected).Should().Be(noTests, "nothing expected tests yet");
+        OrchestratorService.HoldToEarlierTests(Passed with { TestsExpected = true }, expected).Status.Should().Be(BuildCheckStatus.Passed);
+        expected.Value.Should().BeTrue();
+        OrchestratorService.HoldToEarlierTests(Passed, expected).Status.Should().Be(BuildCheckStatus.Passed, "tests ran");
+        OrchestratorService.HoldToEarlierTests(CompileError, expected).Should().Be(CompileError);
+        OrchestratorService.HoldToEarlierTests(noTests, expected).Status.Should().Be(BuildCheckStatus.TestsFailed);
     }
 
     [Fact]

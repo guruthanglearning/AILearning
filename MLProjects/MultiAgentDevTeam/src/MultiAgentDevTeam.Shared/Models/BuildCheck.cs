@@ -62,6 +62,10 @@ public record BuildCheckResult
     [JsonIgnore]
     public string? InputFingerprint { get; init; }
 
+    /// <summary>QA's test project was among the checked files, so tests had to run for the check to pass.</summary>
+    [JsonIgnore]
+    public bool TestsExpected { get; init; }
+
     public static BuildCheckResult Skipped(string reason) => new() { Status = BuildCheckStatus.Skipped, Reason = reason };
 
     /// <summary>One line for the run log.</summary>

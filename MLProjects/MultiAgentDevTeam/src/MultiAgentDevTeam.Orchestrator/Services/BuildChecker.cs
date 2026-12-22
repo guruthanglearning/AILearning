@@ -129,8 +129,9 @@ public partial class BuildChecker : IBuildChecker
         Func<string, Task>? progress = null, CancellationToken ct = default)
     {
         var files = StagedFiles(requirement, artifacts);
-        var result = await RunCheckAsync(files, sessionId, attempt, ExpectsTests(requirement, artifacts), progress, ct);
-        return result with { Attempt = attempt, InputFingerprint = Fingerprint(files) };
+        var expectTests = ExpectsTests(requirement, artifacts);
+        var result = await RunCheckAsync(files, sessionId, attempt, expectTests, progress, ct);
+        return result with { Attempt = attempt, InputFingerprint = Fingerprint(files), TestsExpected = expectTests };
     }
 
     private async Task<BuildCheckResult> RunCheckAsync(
@@ -1023,15 +1024,18 @@ public partial class BuildChecker : IBuildChecker
         var coverage = ParseCoverage(Path.Combine(outDir, "tests"));
         var executed = tests.Total - tests.Skipped;
 
+        // Counts that don't add up can't vouch for anything, whatever dotnet test returned: none of the report's
+        // numbers, names or coverage are passed on, so nothing downstream takes them as tests that ran
+        if (!tests.Consistent)
+            return new BuildCheckResult
+            {
+                Status = BuildCheckStatus.TestsFailed,
+                Reason = "the test reports are inconsistent (their counts don't add up), so the run can't be trusted"
+            };
+
         string? reason = null;
         var failed = container.ExitCode == ExitTestsFailed || tests.Failed > 0;
-        if (!tests.Consistent)
-        {
-            // Counts that don't add up can't vouch for anything, whatever dotnet test returned
-            failed = true;
-            reason = "the test reports are inconsistent (their counts don't add up), so the run can't be trusted";
-        }
-        else if (container.ExitCode == ExitTestsFailed && tests.Failed == 0)
+        if (container.ExitCode == ExitTestsFailed && tests.Failed == 0)
             reason = $"dotnet test failed: {LastLines(ReadLogTail(Path.Combine(outDir, "test.log")))}";
         else if (!failed && executed == 0 && expectTests)
         {

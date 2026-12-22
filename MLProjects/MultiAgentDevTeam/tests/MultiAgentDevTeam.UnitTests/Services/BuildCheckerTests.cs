@@ -197,6 +197,11 @@ public class BuildCheckerTests : IDisposable
 
         result.Status.Should().Be(BuildCheckStatus.TestsFailed);
         result.Reason.Should().Contain("inconsistent");
+        result.TestsExecuted.Should().Be(0, "an inconsistent report's counts aren't passed on as tests that ran");
+        result.TestsTotal.Should().Be(0);
+        result.FailedTests.Should().BeEmpty();
+        result.CoveragePercent.Should().BeNull();
+        result.TestsExpected.Should().BeTrue();
     }
 
     [Fact]

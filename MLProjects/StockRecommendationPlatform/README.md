@@ -963,7 +963,7 @@ A degraded agent does **not** stop the analysis — the Supervisor proceeds with
 | Local dev | `launch.ps1` — single-command startup (backend + frontend, auto port sync) |
 | Containers | Docker Compose — full stack: Postgres 16 + Redis 7 + FastAPI backend + Next.js frontend |
 | Kubernetes | `k8s/` manifests — 2 backend replicas + 2 frontend replicas + Postgres StatefulSet + Redis; deployable to Docker Desktop K8s or any cluster |
-| Image builds | `k8s/build.ps1` — builds `stockresearch-backend:latest` and `stockresearch-frontend:k8s` |
+| Image builds | `k8s/build.ps1` — builds `stockresearch-backend:latest` and `stockresearch-frontend:k8s`; exits non-zero if either build fails |
 | Migrations | Alembic init container in K8s; runs automatically on Docker Compose first boot |
 | Tracing | OpenTelemetry → OTLP gRPC exporter |
 | Metrics | Prometheus `/metrics` — scraped + visualized in a provisioned Grafana dashboard ([details](#monitoring)) |

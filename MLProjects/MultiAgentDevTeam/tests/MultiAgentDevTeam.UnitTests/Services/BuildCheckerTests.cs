@@ -1061,6 +1061,17 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public void ParseTestResults_LongTestNames_AreCutLikeMessages()
+    {
+        var folder = Path.Combine(_work, "longname");
+        WriteTrx(folder, 1, 0, 1, [(new string('N', 100_000), "boom")]);
+
+        var name = BuildChecker.ParseTestResults(folder).FailedTests.Single().Name;
+
+        name.Length.Should().BeLessThanOrEqualTo(301);
+    }
+
+    [Fact]
     public void ParseTestResults_FailuresAreMatchedToTheirOwnReport()
     {
         // b.trx counts a failure, a.trx lists one it doesn't count: the totals would hide the contradiction

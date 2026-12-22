@@ -1152,7 +1152,8 @@ public partial class BuildChecker : IBuildChecker
             foreach (var result in failing.Take(BuildCheckResult.MaxListed - failures.Count))
             {
                 var message = result.Descendants(Trx + "Message").FirstOrDefault()?.Value ?? (string?)result.Attribute("outcome") ?? "failed";
-                failures.Add(new FailedTest((string?)result.Attribute("testName") ?? "unknown test", Shorten(message)));
+                // The name comes from the report like the message, so it's cut the same way
+                failures.Add(new FailedTest(Shorten((string?)result.Attribute("testName") ?? "unknown test"), Shorten(message)));
             }
         }
         // No real run has more tests than an int holds: a total that big is a forged report

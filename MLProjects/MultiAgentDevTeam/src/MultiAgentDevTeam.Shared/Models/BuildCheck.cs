@@ -109,6 +109,7 @@ public record BuildCheckResult
     public string ToMarkdown(IEnumerable<string>? history = null)
     {
         var sb = new StringBuilder();
+        var lines = history?.ToList() ?? [];
         sb.AppendLine("# Build & Test Report");
         sb.AppendLine();
         if (Status == BuildCheckStatus.Skipped)
@@ -116,6 +117,7 @@ public record BuildCheckResult
             sb.AppendLine($"The project was **not** compiled or tested: {Reason}");
             sb.AppendLine();
             sb.AppendLine("Requirements were judged by reading the code only.");
+            AppendHistory(sb, lines);
             return sb.ToString().TrimEnd().ReplaceLineEndings("\n");
         }
 
@@ -126,17 +128,20 @@ public record BuildCheckResult
         sb.AppendLine($"| Build | {(Status == BuildCheckStatus.BuildFailed ? "❌ failed" : "✅ succeeded")} |");
         sb.AppendLine($"| Tests | {(Status == BuildCheckStatus.BuildFailed ? "not run" : TestsExecuted == 0 ? "none ran" : $"{TestsPassed} passed, {TestsFailed} failed, {TestsSkipped} skipped of {TestsTotal}")} |");
         sb.AppendLine($"| Line coverage | {(CoveragePercent is { } c ? Percent(c) : "not measured")} |");
-        sb.AppendLine($"| Checks run | {Attempt} |");
+        // Every check run, not the attempt number of the result that stands (an earlier failure can outlive later checks)
+        sb.AppendLine($"| Checks run | {(lines.Count > 0 ? lines.Count : Attempt)} |");
         AppendDetails(sb);
-
-        var lines = history?.ToList() ?? [];
-        if (lines.Count > 1)
-        {
-            sb.AppendLine();
-            sb.AppendLine("## History");
-            foreach (var line in lines) sb.AppendLine($"- {line}");
-        }
+        AppendHistory(sb, lines);
         return sb.ToString().TrimEnd().ReplaceLineEndings("\n");
+    }
+
+    /// <summary>One summary line per check run, whatever the result that stands.</summary>
+    private static void AppendHistory(StringBuilder sb, List<string> lines)
+    {
+        if (lines.Count == 0) return;
+        sb.AppendLine();
+        sb.AppendLine("## History");
+        foreach (var line in lines) sb.AppendLine($"- {line}");
     }
 
     private string StatusText() => Status switch

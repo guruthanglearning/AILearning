@@ -662,10 +662,12 @@ public partial class BuildChecker : IBuildChecker
             ProjectWriter.FindRequestedFolder(requirement)).Any(f => IsProject(f.Path));
 
     // MSBuild runs targets, tasks and response files while restore evaluates the project; NuGet sources
-    // could fill the shared package cache with packages from anywhere; and the restore imports are trusted
+    // could fill the shared package cache with packages from anywhere; the restore imports are trusted
     // only because NuGetPackageRoot is the check's package folder, which a project setting it (or turning the
-    // imports off and on) would change
-    [GeneratedRegex(@"<\s*(?<what>Target|UsingTask|Exec|Import)\b|(?<what>InitialTargets)\s*=|(?<what>RestoreSources|RestoreAdditionalProjectSources|RestoreConfigFile|RestoreFallbackFolders|RestorePackagesPath|NuGetPackageRoot|NuGetPackageFolders|ExcludeRestorePackageImports)\b",
+    // imports off and on) would change; and the SDK's import hooks (Directory.Build.* paths, CustomBefore/After*,
+    // extension and obj folders, ImportByWildcard*, LanguageTargets) would point imports somewhere else. Every
+    // staged MSBuild project is screened anyway, whatever a hook points at; refusing them is a second layer
+    [GeneratedRegex(@"<\s*(?<what>Target|UsingTask|Exec|Import)\b|(?<what>InitialTargets)\s*=|(?<what>RestoreSources|RestoreAdditionalProjectSources|RestoreConfigFile|RestoreFallbackFolders|RestorePackagesPath|NuGetPackageRoot|NuGetPackageFolders|ExcludeRestorePackageImports|DirectoryBuildPropsPath|DirectoryBuildTargetsPath|DirectoryPackagesPropsPath|ImportDirectoryBuild\w*|ImportDirectoryPackagesProps|CustomBefore\w*|CustomAfter\w*|ImportByWildcard\w*|ImportUserLocationsByWildcard\w*|ImportProjectExtension\w*|MSBuildProjectExtensionsPath|BaseIntermediateOutputPath|MSBuildUserExtensionsPath|MSBuildExtensionsPath\w*|AlternateCommonProps|LanguageTargets)\b",
         RegexOptions.IgnoreCase)]
     private static partial Regex CustomBuildLogic();
 
@@ -682,9 +684,15 @@ public partial class BuildChecker : IBuildChecker
                 || name.EndsWith(".user", StringComparison.OrdinalIgnoreCase))
                 return $"{file.Path} adds custom MSBuild logic";
             // MSBuild SDKs named there are downloaded from NuGet and run while restore evaluates the project
-            if (name.Equals("global.json", StringComparison.OrdinalIgnoreCase) && file.Content.Contains("msbuild-sdks", StringComparison.OrdinalIgnoreCase))
-                return $"{file.Path} names MSBuild SDKs, custom MSBuild logic";
-            if (!IsProject(name) && !name.EndsWith(".props", StringComparison.OrdinalIgnoreCase)) continue;
+            if (name.Equals("global.json", StringComparison.OrdinalIgnoreCase))
+            {
+                var sdks = GlobalJsonProblem(file.Content);
+                if (sdks is not null) return $"{file.Path} {sdks}";
+                continue;
+            }
+            // Any file MSBuild could import, whatever it's called, is screened: a property can point an import
+            // at a staged .txt as easily as at a .props
+            if (!IsProject(name) && !name.EndsWith(".props", StringComparison.OrdinalIgnoreCase) && !IsMsBuildProject(file.Content)) continue;
 
             var match = CustomBuildLogic().Match(file.Content);
             if (match.Success)
@@ -694,6 +702,41 @@ public partial class BuildChecker : IBuildChecker
                 return $"{file.Path} {structural}";
         }
         return null;
+    }
+
+    /// <summary>Whether text is an MSBuild project (XML whose root is <c>&lt;Project&gt;</c>), the only kind MSBuild imports.</summary>
+    private static bool IsMsBuildProject(string content)
+    {
+        try
+        {
+            using var reader = XmlReader.Create(new StringReader(content), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+            return reader.MoveToContent() == XmlNodeType.Element && reader.LocalName.Equals("Project", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (XmlException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>A global.json that names MSBuild SDKs (property names decoded, at any depth), or that can't be read.</summary>
+    private static string? GlobalJsonProblem(string content)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(content, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            return NamesProperty(doc.RootElement, "msbuild-sdks") ? "names MSBuild SDKs, custom MSBuild logic" : null;
+        }
+        catch (JsonException)
+        {
+            return "isn't valid JSON, so the SDKs it names can't be checked";
+        }
+
+        static bool NamesProperty(JsonElement element, string name) => element.ValueKind switch
+        {
+            JsonValueKind.Object => element.EnumerateObject().Any(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase) || NamesProperty(p.Value, name)),
+            JsonValueKind.Array => element.EnumerateArray().Any(e => NamesProperty(e, name)),
+            _ => false
+        };
     }
 
     /// <summary>

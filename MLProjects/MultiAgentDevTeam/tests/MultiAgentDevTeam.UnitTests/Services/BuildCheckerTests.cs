@@ -133,6 +133,13 @@ public class BuildCheckerTests : IDisposable
     [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET&#46;Sdk;Evil.Sdk\"></Project>", "SDK")]
     [InlineData("App.csproj", "<Project><projectreference include='build/evil.proj' /></Project>", "references")]
     [InlineData("Directory.Build.props", "<Project><PropertyGroup>", "valid XML")]
+    [InlineData("Directory.Build.props", "<Project><PropertyGroup><DirectoryBuildTargetsPath>hooks/build.txt</DirectoryBuildTargetsPath></PropertyGroup></Project>", "DirectoryBuildTargetsPath")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><CustomAfterMicrosoftCommonTargets>$(MSBuildThisFileDirectory)x.txt</CustomAfterMicrosoftCommonTargets></PropertyGroup></Project>", "CustomAfterMicrosoftCommonTargets")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><BaseIntermediateOutputPath>other/</BaseIntermediateOutputPath></PropertyGroup></Project>", "BaseIntermediateOutputPath")]
+    [InlineData("hooks/build.txt", "<Project><Target Name=\"X\" BeforeTargets=\"Restore\" /></Project>", "Target")]
+    [InlineData("data/anything.xml", "<?xml version=\"1.0\"?>\n<project><usingtask TaskName=\"X\" /></project>", "custom MSBuild logic")]
+    [InlineData("global.json", "{\"msbuild\\u002dsdks\":{\"Evil.Sdk\":\"1.0.0\"}}", "MSBuild SDKs")]
+    [InlineData("global.json", "{ not json", "valid JSON")]
     public void ProjectsThatPullInOtherBuildLogic_AreFound(string path, string content, string reason) =>
         BuildChecker.FindCustomBuildLogic([new ProjectFile(path, content)]).Should().Contain(path).And.Contain(reason);
 
@@ -141,7 +148,9 @@ public class BuildCheckerTests : IDisposable
         BuildChecker.FindCustomBuildLogic([
             new ProjectFile("tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.12.0\" /><ProjectReference Include=\"..\\..\\src\\App\\App.csproj\" /></ItemGroup></Project>"),
             new ProjectFile("src/Web/Web.csproj", "<Project Sdk='Microsoft.NET.Sdk.Web'><ItemGroup><ProjectReference Condition=\"'$(X)' != ''\" Include=\"..\\App\\App&#46;csproj\" /></ItemGroup></Project>"),
-            new ProjectFile("global.json", "{\"sdk\":{\"version\":\"10.0.100\"}}")
+            new ProjectFile("global.json", "{\"sdk\":{\"version\":\"10.0.100\"}, // comments are allowed\n}"),
+            new ProjectFile("appsettings.json", "{\"Logging\":{}}"),
+            new ProjectFile("data/settings.xml", "<settings><Target>prod</Target></settings>")
         ]).Should().BeNull();
 
     [Fact]

@@ -21,6 +21,9 @@ public class ProcessRunner : IProcessRunner
     /// <summary>Only the end of the output is kept: that's where errors are, and it bounds memory.</summary>
     public const int MaxOutputChars = 64 * 1024;
 
+    /// <summary>How long to wait for the rest of the output once the process has exited or been killed.</summary>
+    public static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(5);
+
     public async Task<ProcessResult> RunAsync(string fileName, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken ct = default)
     {
         var info = new ProcessStartInfo(fileName)
@@ -64,12 +67,19 @@ public class ProcessRunner : IProcessRunner
         {
             try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
             // The pipes close with the process; don't wait long for anything that inherited them
-            await Task.WhenAny(readers, Task.Delay(TimeSpan.FromSeconds(5), CancellationToken.None));
+            await Task.WhenAny(readers, Task.Delay(DrainTimeout, CancellationToken.None));
             ct.ThrowIfCancellationRequested();
             return new ProcessResult(-1, Tail(output), TimedOut: true);
         }
-        // The rest of the output, up to the end of both streams
-        await readers;
+        // The rest of the output, up to the end of both streams; a descendant that kept a pipe open
+        // can't hold the run past a short drain
+        try
+        {
+            await readers.WaitAsync(DrainTimeout, ct);
+        }
+        catch (TimeoutException)
+        {
+        }
         return new ProcessResult(process.ExitCode, Tail(output));
     }
 

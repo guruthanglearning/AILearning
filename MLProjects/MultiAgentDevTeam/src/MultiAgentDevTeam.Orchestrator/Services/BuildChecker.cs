@@ -148,6 +148,8 @@ public partial class BuildChecker : IBuildChecker
             // it can't change the code that's built and tested or leave reports for the test phase
             var restoreSrc = Path.Combine(root, "restore");
             var restoreOut = Path.Combine(root, "restore-out");
+            // Owner-only before anything is written, so no other host user can read the project while it's staged
+            CreateOwnerOnly(root);
             foreach (var dir in new[] { src, check, outDir, restoreSrc, restoreOut }) Directory.CreateDirectory(dir);
             await ProjectWriter.WriteFilesAsync(src, files, ct);
             await ProjectWriter.WriteFilesAsync(restoreSrc, files, ct);
@@ -202,6 +204,29 @@ public partial class BuildChecker : IBuildChecker
             File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             foreach (var folder in writable) SetTree(folder, read | write | traverse, read | write);
             foreach (var folder in readable) SetTree(folder, read | traverse | UnixFileMode.UserWrite, read | UnixFileMode.UserWrite);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            // A drive without Unix modes (a Windows drive seen from a container) needs none of this
+        }
+    }
+
+    /// <summary>
+    /// Creates the work folder; on Linux or macOS as owner-only (0700), whatever the umask, so nothing written
+    /// into it is readable by other host users at any point. A drive without Unix modes keeps its own.
+    /// </summary>
+    public static void CreateOwnerOnly(string root)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(root);
+            return;
+        }
+        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        Directory.CreateDirectory(root, ownerOnly);
+        try
+        {
+            File.SetUnixFileMode(root, ownerOnly);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
         {

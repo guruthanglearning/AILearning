@@ -1053,6 +1053,18 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public void CreateOwnerOnly_ClosesTheWorkFolderBeforeAnythingIsWritten()
+    {
+        var root = Path.Combine(_work, "owner-only");
+
+        BuildChecker.CreateOwnerOnly(root);
+
+        Directory.Exists(root).Should().BeTrue();
+        if (!OperatingSystem.IsWindows())
+            File.GetUnixFileMode(root).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    [Fact]
     public void OpenToContainer_OpensTheMountedFolders_AndClosesTheParent()
     {
         var root = Path.Combine(_work, "perm");

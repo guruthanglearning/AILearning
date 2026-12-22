@@ -54,6 +54,20 @@ public class ProcessRunnerTests
     }
 
     [Fact]
+    public async Task AChildHoldingThePipe_CantHoldTheRunPastTheDrain()
+    {
+        // The shell exits at once; the background sleep keeps stdout open for 30 s
+        if (OperatingSystem.IsWindows()) return; // no portable way to leave a child on the pipe here
+
+        var started = DateTime.UtcNow;
+        var result = await _runner.RunAsync("sh", ["-c", "sleep 30 & echo hi"], TimeSpan.FromSeconds(60));
+
+        result.Succeeded.Should().BeTrue();
+        result.Output.Should().Contain("hi");
+        (DateTime.UtcNow - started).Should().BeLessThan(TimeSpan.FromSeconds(20));
+    }
+
+    [Fact]
     public async Task SlowProcess_IsKilledAtTheTimeout()
     {
         var (file, args) = OperatingSystem.IsWindows()

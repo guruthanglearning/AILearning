@@ -149,6 +149,12 @@ public partial class BuildChecker : IBuildChecker
         var projects = files.Where(f => IsProject(f.Path)).Select(f => f.Path).ToList();
         if (projects.Count == 0)
             return BuildCheckResult.Skipped("the generated code has no .csproj project file to build");
+        // Projects in one folder share obj/project.assets.json: each would be built against whichever restore
+        // graph was written last, so the result wouldn't say anything about either
+        var shared = projects.GroupBy(p => Path.GetDirectoryName(p.Replace('\\', '/')) ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(g => g.Count() > 1);
+        if (shared is not null)
+            return BuildCheckResult.Skipped($"{string.Join(" and ", shared)} are in one folder and would share one obj/project.assets.json, so they can't be built reliably");
 
         var unsafeLogic = FindCustomBuildLogic(files);
         if (unsafeLogic is not null)
@@ -405,7 +411,8 @@ public partial class BuildChecker : IBuildChecker
         // Checked on the decoded values, so an entity such as &#36;([ can't hide one
         var values = doc.Descendants().SelectMany(e => e.Attributes().Select(a => a.Value)
             .Concat(e.Nodes().OfType<XText>().Select(t => t.Value)));
-        if (values.Any(v => v.Contains("$([", StringComparison.Ordinal) || v.Contains("@(", StringComparison.Ordinal) || v.Contains("%(", StringComparison.Ordinal)))
+        if (values.Any(v => v.Contains("$([", StringComparison.Ordinal) || v.Contains("@(", StringComparison.Ordinal) || v.Contains("%(", StringComparison.Ordinal)
+                            || InstancePropertyFunction.IsMatch(v)))
             return "a property function or item transform";
         var project = doc.Root!;
         if (project.Name != MsBuild + "Project" || project.Attributes().Any(a => !a.IsNamespaceDeclaration && a.Name != "ToolsVersion"))
@@ -820,6 +827,9 @@ public partial class BuildChecker : IBuildChecker
         }
         return null;
     }
+
+    /// <summary>An instance property function or registry lookup, such as <c>$(X.Replace(...))</c> or <c>$(Registry:...)</c>.</summary>
+    private static readonly Regex InstancePropertyFunction = new(@"\$\(\s*[A-Za-z_][\w-]*\s*[.:]", RegexOptions.Compiled);
 
     private static readonly string[] HookSuffixes = ["Targets", "Props", "TargetsPath", "PropsPath"];
 

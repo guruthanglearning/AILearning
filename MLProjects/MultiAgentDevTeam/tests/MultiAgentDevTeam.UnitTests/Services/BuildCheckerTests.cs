@@ -87,6 +87,18 @@ public class BuildCheckerTests : IDisposable
         _runner.Calls.Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task TwoProjectsInOneFolder_SkipWithoutCallingDocker()
+    {
+        var code = Code + "\n### File: src/App/Other.csproj\n```xml\n<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n```\n";
+
+        var result = await Check(Checker(), code: code);
+
+        result.Status.Should().Be(BuildCheckStatus.Skipped);
+        result.Reason.Should().Contain("src/App/App.csproj and src/App/Other.csproj").And.Contain("project.assets.json");
+        _runner.Calls.Should().BeEmpty();
+    }
+
     [Theory]
     [InlineData("<Project><Target Name=\"X\" BeforeTargets=\"Restore\"><Exec Command=\"curl evil\" /></Target></Project>", "Target")]
     [InlineData("<Project InitialTargets=\"X\"></Project>", "InitialTargets")]
@@ -1532,6 +1544,8 @@ public class BuildCheckerTests : IDisposable
     [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "/src/evil.props\" Condition", "import")]
     [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "$(NuGetPackageRoot)../../src/evil.props\" Condition", "import")]
     [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "$(NuGetPackageRoot)%2E%2E/%2E%2E/src/evil.props\" Condition", "import")]
+    [InlineData("Condition=\"Exists('$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props')\"", "Condition=\"$(NuGetPackageRoot.Contains('x'))\"", "property function")]
+    [InlineData("Condition=\"Exists('$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props')\"", "Condition=\"'$(Registry:HKEY_LOCAL_MACHINE\\X)' != ''\"", "property function")]
     [InlineData("$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props\" Condition", "$(NuGetPackageRoot)xunit.core/%2e%2e/%2e%2e/%2e%2e/src/evil.props\" Condition", "import")]
     [InlineData(">True</RestoreSuccess>", ">$([System.IO.File]::ReadAllText('/x'))</RestoreSuccess>", "property function")]
     [InlineData("<SourceRoot Include=\"/root/.nuget/packages/\" />", "<Compile Include=\"/tmp/x.cs\" />", "item")]

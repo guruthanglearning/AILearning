@@ -1323,8 +1323,9 @@ public partial class BuildChecker : IBuildChecker
     private static IEnumerable<XDocument?> LoadReports(string folder, string pattern)
     {
         // The container creates out/tests, so it could make it a link: only a real folder inside a real out/ is
-        // read. Missing is no report; a link may stand for one, so it's a report that couldn't be read
-        if (IsLink(folder) || IsLink(Path.GetDirectoryName(Path.GetFullPath(folder))!))
+        // read. Missing is no report; a link, or a file where the folder should be, may stand for one, so it's a
+        // report that couldn't be read
+        if (IsLink(folder) || IsLink(Path.GetDirectoryName(Path.GetFullPath(folder))!) || File.Exists(folder))
         {
             yield return null;
             yield break;

@@ -1229,6 +1229,8 @@ public class BuildCheckerTests : IDisposable
         Directory.CreateSymbolicLink(Path.Combine(linkedRoot, "tests"), target);
         BuildChecker.ParseTestResults(Path.Combine(linkedRoot, "tests")).Consistent.Should().BeFalse("out/tests is a link");
         BuildChecker.ParseTestResults(Path.Combine(linkedRoot, "missing")).Consistent.Should().BeTrue("no reports at all is not a lost one");
+        File.WriteAllText(Path.Combine(linkedRoot, "afile"), "not a folder");
+        BuildChecker.ParseTestResults(Path.Combine(linkedRoot, "afile")).Consistent.Should().BeFalse("a file where out/tests should be");
     }
 
     [Fact]

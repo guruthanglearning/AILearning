@@ -61,7 +61,7 @@ The scripts exit 0 even when checks fail, so read the printed summary and confir
 - Local dev: `node frontend/scripts/validate_local_deep.js` (targets `http://localhost:3001`)
 
 ### Deploy to Kubernetes after every merged PR
-1. From `main`, run `.\k8s\build.ps1`. If the PR changed anything under `k8s\`, apply it to both clusters first (`kubectl --context <ctx> apply -k k8s\`). Then roll out to **both** clusters:
+1. From `main`, run `.\k8s\build.ps1`. It doesn't stop when a Docker build fails, so check its output and confirm both images built before going on; otherwise the clusters restart on the old images. If the PR changed anything under `k8s\`, apply it to both clusters first (`kubectl --context <ctx> apply -k k8s\`). Then roll out to **both** clusters:
    - Docker Desktop: `kubectl --context docker-desktop -n stockresearch rollout restart deploy/backend deploy/frontend`
    - kind: `kind load docker-image stockresearch-backend:latest stockresearch-frontend:k8s --name stockresearch`, then the same rollout restart with `--context kind-stockresearch`.
 2. Verify: `rollout status` succeeds with new pods Running; the changed API routes return correct data on each cluster's backend (Docker Desktop via `http://api.stockresearch.local`, kind via `http://localhost:30810`); changed UI pages return 200 with no console errors (Playwright with `channel="msedge"`).

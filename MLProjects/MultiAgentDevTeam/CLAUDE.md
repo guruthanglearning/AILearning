@@ -275,6 +275,20 @@ tests/
 
 ---
 
+## Opening the UI and API
+
+When asked to open the UI, the API, or "the app in Edge", open **only** the Kubernetes hostnames, both in one Edge launch:
+- UI: `http://app.multiagentdevteam.local`
+- API (Swagger): `http://api.multiagentdevteam.local`
+
+Don't open the localhost ports (Docker `:3000`/`:5000`, K8s NodePorts `:30000`/`:30080`) for this.
+
+```bash
+"/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" http://app.multiagentdevteam.local http://api.multiagentdevteam.local &
+```
+
+The hostnames go through Docker Desktop's ingress-nginx (localhost:80) via `k8s/ingress.yaml` and need hosts-file entries for both names pointing at `127.0.0.1` (admin required). Before opening, check the deployment is up (`kubectl --context docker-desktop get pods -n multi-agent-dev-team`, `curl http://api.multiagentdevteam.local/health`). If not, confirm `kubectl config current-context` is `docker-desktop` (the script uses the current context, and the images use `imagePullPolicy: Never`, so they exist only in Docker Desktop), then run `powershell -NoProfile -File scripts/deploy-k8s.ps1` (`pwsh` isn't installed on this machine).
+
 ## Workflow Rules for Claude
 
 1. **Always build before committing** — run `dotnet build` and confirm 0 errors

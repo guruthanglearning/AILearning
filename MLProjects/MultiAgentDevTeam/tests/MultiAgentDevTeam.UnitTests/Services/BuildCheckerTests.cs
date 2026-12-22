@@ -140,6 +140,7 @@ public class BuildCheckerTests : IDisposable
     [InlineData("data/anything.xml", "<?xml version=\"1.0\"?>\n<project><usingtask TaskName=\"X\" /></project>", "custom MSBuild logic")]
     [InlineData("global.json", "{\"msbuild\\u002dsdks\":{\"Evil.Sdk\":\"1.0.0\"}}", "MSBuild SDKs")]
     [InlineData("global.json", "{ not json", "valid JSON")]
+    [InlineData("global.json", "{\"\\uD800\":{\"msbuild-sdks\":{}}}", "valid JSON")]
     [InlineData("hooks/bom.txt", "\uFEFF<Project><Target Name=\"X\" /></Project>", "Target")]
     [InlineData("hooks/dtd.txt", "<!DOCTYPE p []><Project><UsingTask TaskName=\"X\" /></Project>", "UsingTask")]
     [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><CodeAnalysisTargets>hooks/x.txt</CodeAnalysisTargets></PropertyGroup></Project>", "CodeAnalysisTargets")]
@@ -1338,6 +1339,28 @@ public class BuildCheckerTests : IDisposable
         counts.Total.Should().Be(consistent ? 1 : 0, "a report over the node limit is never loaded");
     }
 
+    [Fact]
+    public void XmlNestedTooDeeply_IsRefusedBeforeLoading_AndShallowerIsFine()
+    {
+        static string Nest(int depth) => string.Concat(Enumerable.Repeat("<a>", depth)) + string.Concat(Enumerable.Repeat("</a>", depth));
+        var deep = Nest(BuildChecker.MaxXmlDepth + 5);
+
+        // A project file
+        BuildChecker.FindCustomBuildLogic([new ProjectFile("App.csproj", $"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup>{deep}</ItemGroup></Project>")])
+            .Should().Contain("nests too deeply");
+        BuildChecker.FindCustomBuildLogic([new ProjectFile("App.csproj", $"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup>{Nest(50)}</ItemGroup></Project>")])
+            .Should().BeNull();
+        // NuGet's props
+        BuildChecker.NuGetImportProblem(RealProps.Replace("</Project>", deep + "</Project>"), definesPackageRoot: true)
+            .Should().Be("too many XML nodes, or nested too deeply");
+        // A test report: unreadable, so inconsistent
+        var folder = Path.Combine(_work, "deep");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>{deep}</Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\"/></ResultSummary></TestRun>");
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
+    }
+
     [Theory]
     [InlineData(1_000, false)]
     [InlineData(BuildChecker.MaxReportNodes, true)]
@@ -1348,7 +1371,7 @@ public class BuildCheckerTests : IDisposable
 
         var problem = BuildChecker.NuGetImportProblem(props, definesPackageRoot: true);
 
-        if (refused) problem.Should().Be("too many XML nodes");
+        if (refused) problem.Should().Be("too many XML nodes, or nested too deeply");
         else problem.Should().BeNull();
     }
 
@@ -1550,6 +1573,8 @@ public class BuildCheckerTests : IDisposable
     [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../src/G/evil/../../../../etc/x","path":"../../src/G/G.csproj"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"project":{"restore":{"packagesPath":"/src/","packagesPath":"/root/.nuget/packages/"}}}""")]
     [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"../outside":{}}""")]
+    [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"\uD800":{}}""")]
+    [InlineData("""{"libraries":{"x/1":{"type":"package","path":"x/\uDC00","sha512":"/6IgWhFml9eVnMWpnLHi7NzZQdZxiEnTlmHRZpq8Ki8vCkODW3/p9t3t+hsHWEhpLhwbHKOgL4cQ4ABZ2At1pg=="}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     public void AssetsProblem_RejectsOtherPackageFoldersAndPaths(string json)
     {
         BuildChecker.AssetsProblem(RealAssets, "tests/G.Tests").Should().BeNull();

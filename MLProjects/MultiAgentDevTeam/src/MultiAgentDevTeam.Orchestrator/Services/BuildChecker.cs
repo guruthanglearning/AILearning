@@ -60,6 +60,12 @@ public partial class BuildChecker : IBuildChecker
     /// </summary>
     public const int MaxReportNodes = 2_000_000;
 
+    /// <summary>
+    /// How deeply XML may nest; deeper is refused before loading. Real projects, NuGet's files and the reports
+    /// nest a handful of levels, and very deep nesting could exhaust the stack when the text is read back.
+    /// </summary>
+    public const int MaxXmlDepth = 256;
+
     /// <summary>All the reports of one check together; beyond it the rest are ignored.</summary>
     public const long MaxTotalReportBytes = 128L * 1024 * 1024;
 
@@ -388,7 +394,7 @@ public partial class BuildChecker : IBuildChecker
         {
             // Counted while streaming first: millions of tiny elements within the size limit stay unloaded
             using (var counter = XmlReader.Create(new StringReader(xml), settings))
-                if (!WithinNodeLimit(counter)) return "too many XML nodes";
+                if (!WithinNodeLimit(counter)) return "too many XML nodes, or nested too deeply";
             using var reader = XmlReader.Create(new StringReader(xml), settings);
             doc = XDocument.Load(reader);
         }
@@ -622,7 +628,8 @@ public partial class BuildChecker : IBuildChecker
             }
             return null;
         }
-        catch (JsonException)
+        // A string that can't be decoded (an unpaired \uD800 escape) throws InvalidOperationException when read
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
             return "not JSON";
         }
@@ -757,7 +764,7 @@ public partial class BuildChecker : IBuildChecker
             using var doc = JsonDocument.Parse(content, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
             return NamesProperty(doc.RootElement, "msbuild-sdks") ? "names MSBuild SDKs, custom MSBuild logic" : null;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
             return "isn't valid JSON, so the SDKs it names can't be checked";
         }
@@ -781,6 +788,9 @@ public partial class BuildChecker : IBuildChecker
         XDocument doc;
         try
         {
+            // Streamed first, like NuGet's files and the reports: too big or too deeply nested is never loaded
+            using (var counter = ReadAsWritten(content))
+                if (!WithinNodeLimit(counter)) return "has too many XML nodes, or nests too deeply, to be checked";
             using var reader = ReadAsWritten(content);
             doc = XDocument.Load(reader);
         }
@@ -1370,12 +1380,15 @@ public partial class BuildChecker : IBuildChecker
         }
     }
 
-    /// <summary>Streams through XML counting its nodes, in constant memory, up to <see cref="MaxReportNodes"/>.</summary>
+    /// <summary>
+    /// Streams through XML counting its nodes, in constant memory: false past <see cref="MaxReportNodes"/> nodes
+    /// or <see cref="MaxXmlDepth"/> levels of nesting.
+    /// </summary>
     private static bool WithinNodeLimit(XmlReader reader)
     {
         long nodes = 0;
         while (reader.Read())
-            if ((nodes += 1 + reader.AttributeCount) > MaxReportNodes) return false;
+            if ((nodes += 1 + reader.AttributeCount) > MaxReportNodes || reader.Depth > MaxXmlDepth) return false;
         return true;
     }
 

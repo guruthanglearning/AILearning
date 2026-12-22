@@ -238,16 +238,23 @@ public partial class BuildChecker : IBuildChecker
             var obj = Path.GetFullPath(Path.Combine(fromRoot, dir, "obj"));
             if (!Directory.Exists(obj)) continue;
             if (LinkOnTheWay(fromRoot, obj)) return $"restore left a link at {dir}/obj";
+            var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var file in new DirectoryInfo(obj).EnumerateFiles())
             {
                 if (!IsRestoreOutput(file.Name)) continue;
                 var name = $"{dir}/obj/{file.Name}".TrimStart('/');
                 if (!IsPlainFile(file) || file.Length > MaxReportBytes) return $"restore wrote {name} as something other than a plain file of a sensible size";
                 var text = File.ReadAllText(file.FullName);
-                var problem = file.Name == "project.assets.json" ? AssetsProblem(text, dir) : NuGetImportProblem(text);
+                var problem = file.Name == "project.assets.json"
+                    ? AssetsProblem(text, dir)
+                    : NuGetImportProblem(text, definesPackageRoot: file.Name.EndsWith(".props", StringComparison.Ordinal));
                 if (problem is not null) return $"restore wrote {name}, which doesn't look like NuGet's ({problem})";
                 copies.Add((file, Path.Combine(to, dir, "obj", file.Name)));
+                names.Add(file.Name);
             }
+            // A .targets file's imports use the NuGetPackageRoot its .props file sets
+            var orphan = names.FirstOrDefault(n => n.EndsWith(".targets", StringComparison.Ordinal) && !names.Contains(n[..^".targets".Length] + ".props"));
+            if (orphan is not null) return $"restore wrote {$"{dir}/obj/{orphan}".TrimStart('/')} without its .props";
         }
         foreach (var (file, target) in copies)
         {
@@ -275,9 +282,13 @@ public partial class BuildChecker : IBuildChecker
     /// conditions; NuGet's own properties and <c>Pkg*</c> package paths, as plain text; <c>SourceRoot</c> items;
     /// and imports of <c>$(NuGetPackageRoot)</c> followed by a relative path. Nothing that MSBuild would run or
     /// that points the build elsewhere (a property function, an item transform, another property such as
-    /// <c>CustomBeforeMicrosoftCommonTargets</c>, an import from outside the package folder).
+    /// <c>CustomBeforeMicrosoftCommonTargets</c>, an import from outside the package folder). With
+    /// <paramref name="definesPackageRoot"/> (a <c>.props</c> file, imported before any <c>.targets</c>) the file
+    /// must also set <c>NuGetPackageRoot</c>, under no condition but NuGet's own two, which always hold in the
+    /// build: the project files can't set <c>NuGetPackageRoot</c> or <c>ExcludeRestorePackageImports</c>
+    /// (<see cref="FindCustomBuildLogic"/>), so every <c>$(NuGetPackageRoot)</c> import is in the package folder.
     /// </summary>
-    public static string? NuGetImportProblem(string xml)
+    public static string? NuGetImportProblem(string xml, bool definesPackageRoot = false)
     {
         XDocument doc;
         try
@@ -296,6 +307,7 @@ public partial class BuildChecker : IBuildChecker
         var project = doc.Root!;
         if (project.Name != MsBuild + "Project" || project.Attributes().Any(a => !a.IsNamespaceDeclaration && a.Name != "ToolsVersion"))
             return "not a plain <Project>";
+        var rootDefined = false;
         foreach (var group in project.Elements())
         {
             if (group.Attributes().Any(a => a.Name != "Condition")) return $"an attribute on <{group.Name.LocalName}>";
@@ -303,6 +315,13 @@ public partial class BuildChecker : IBuildChecker
             {
                 if (item.HasElements) return $"nested elements in <{item.Name.LocalName}>";
                 var name = item.Name.LocalName;
+                if (group.Name.LocalName == "PropertyGroup" && name == "NuGetPackageRoot")
+                {
+                    if ((string?)group.Attribute("Condition") is not (null or RestoreImportsCondition)
+                        || (string?)item.Attribute("Condition") is not (null or PackageRootUnsetCondition))
+                        return "a NuGetPackageRoot under a condition of its own";
+                    rootDefined = true;
+                }
                 var problem = group.Name.LocalName switch
                 {
                     "PropertyGroup" when !NuGetProperties.Contains(name) && !PackagePathProperty().IsMatch(name) => $"the property {name}",
@@ -324,8 +343,12 @@ public partial class BuildChecker : IBuildChecker
                 if (problem is not null) return problem;
             }
         }
-        return null;
+        return definesPackageRoot && !rootDefined ? "no NuGetPackageRoot" : null;
     }
+
+    // NuGet's conditions, as it writes them
+    private const string RestoreImportsCondition = " '$(ExcludeRestorePackageImports)' != 'true' ";
+    private const string PackageRootUnsetCondition = " '$(NuGetPackageRoot)' == '' ";
 
     /// <summary>Where a rooted path in <c>project.assets.json</c> may point: the project, NuGet's folders and the SDK.</summary>
     public static readonly string[] AssetsRoots = ["/src/", "/root/.nuget/", "/usr/share/dotnet/"];
@@ -360,13 +383,36 @@ public partial class BuildChecker : IBuildChecker
 
     private static bool IsAllowedAssetsPath(string text, string? key)
     {
-        // Hashes are base64 and may hold '/'; project reference paths were checked against the project already
-        if (key == "sha512") return true;
-        if (key is "path" or "msbuildProject" && !text.StartsWith('/')) return !text.Contains(':');
+        // A package hash is base64 (it may hold '/'), and nothing but one
+        if (key == "sha512") return IsSha512(text);
+        if (text.StartsWith('\\')) return false;
         if (!text.Contains('/') && !text.Contains('\\')) return !(text.Length >= 2 && text[1] == ':' && char.IsLetter(text[0]));
         if (text.StartsWith("https://", StringComparison.Ordinal) || text.StartsWith("http://", StringComparison.Ordinal)) return true;
         if (text.Contains(':') || text.Split('/', '\\').Any(segment => segment == "..")) return false;
         return !text.StartsWith('/') || AssetsRoots.Any(root => text.StartsWith(root, StringComparison.Ordinal));
+    }
+
+    private static bool IsSha512(string text)
+    {
+        Span<byte> hash = stackalloc byte[64];
+        return text.Length == 88 && Convert.TryFromBase64String(text, hash, out var written) && written == 64;
+    }
+
+    /// <summary>
+    /// The first bad path in a library entry of the assets file: its name and every field but <c>path</c> and
+    /// <c>msbuildProject</c>, which <see cref="AssetsProblem"/> checked already (a project reference's may hold
+    /// <c>..</c>, as long as it stays inside the project).
+    /// </summary>
+    private static string? LibraryPathProblem(JsonProperty library)
+    {
+        if (!IsAllowedAssetsPath(library.Name, null)) return $"the path {library.Name}";
+        foreach (var field in library.Value.EnumerateObject().Where(f => f.Name is not ("path" or "msbuildProject")))
+        {
+            if (!IsAllowedAssetsPath(field.Name, null)) return $"the path {field.Name}";
+            var problem = AssetsPathProblem(field.Value, field.Name);
+            if (problem is not null) return problem;
+        }
+        return null;
     }
 
     /// <summary>A referenced .csproj, relative to the referencing project's folder, that stays inside the project.</summary>
@@ -442,7 +488,10 @@ public partial class BuildChecker : IBuildChecker
                 }
             foreach (var section in rootElement.EnumerateObject().Where(p => p.Name != "logs"))
             {
-                var problem = AssetsPathProblem(section.Value, null);
+                // Every library is an object with a checked path by now
+                var problem = section.Name == "libraries" && section.Value.ValueKind == JsonValueKind.Object
+                    ? section.Value.EnumerateObject().Select(LibraryPathProblem).FirstOrDefault(p => p is not null)
+                    : AssetsPathProblem(section.Value, null);
                 if (problem is not null) return $"{problem} in {section.Name}";
             }
             return null;
@@ -472,7 +521,8 @@ public partial class BuildChecker : IBuildChecker
     /// changed them after the check. That's every file except the few that can't be compiled or read by a
     /// test: files named exactly Dockerfile or .dockerignore, and workflow and docs files (.yml, .yaml, .md)
     /// under the top-level .github/. Anything else there counts: a .csproj under .github/ is built, and a
-    /// .cs file there is compiled by a project at the root.
+    /// .cs file there is compiled by a project at the root. The excluded files are assumed not to change what
+    /// the build and tests do: a test that reads the Dockerfile itself wouldn't be re-run for a DevOps change to it.
     /// </summary>
     public static string Fingerprint(IEnumerable<ProjectFile> files)
     {
@@ -508,8 +558,10 @@ public partial class BuildChecker : IBuildChecker
             ProjectWriter.FindRequestedFolder(requirement)).Any(f => IsProject(f.Path));
 
     // MSBuild runs targets, tasks and response files while restore evaluates the project; NuGet sources
-    // could fill the shared package cache with packages from anywhere
-    [GeneratedRegex(@"<\s*(?<what>Target|UsingTask|Exec|Import)\b|(?<what>InitialTargets)\s*=|(?<what>RestoreSources|RestoreAdditionalProjectSources|RestoreConfigFile|RestoreFallbackFolders|RestorePackagesPath)\b",
+    // could fill the shared package cache with packages from anywhere; and the restore imports are trusted
+    // only because NuGetPackageRoot is the check's package folder, which a project setting it (or turning the
+    // imports off and on) would change
+    [GeneratedRegex(@"<\s*(?<what>Target|UsingTask|Exec|Import)\b|(?<what>InitialTargets)\s*=|(?<what>RestoreSources|RestoreAdditionalProjectSources|RestoreConfigFile|RestoreFallbackFolders|RestorePackagesPath|NuGetPackageRoot|NuGetPackageFolders|ExcludeRestorePackageImports)\b",
         RegexOptions.IgnoreCase)]
     private static partial Regex CustomBuildLogic();
 
@@ -834,9 +886,15 @@ public partial class BuildChecker : IBuildChecker
                 consistent = false;
                 continue;
             }
-            var counters = doc.Descendants(Trx + "Counters").FirstOrDefault();
-            // A report without counters, or with a total, executed or outcome that isn't a number, can't say what ran
-            if (counters is null || !CountersValid(counters)) consistent = false;
+            // As the logger writes it: one ResultSummary under the root, with an outcome and the report's only
+            // Counters. Anything else (no counters, a second set, a total, executed or outcome count that isn't
+            // a number) can't say what ran
+            var summary = doc.Root?.Elements(Trx + "ResultSummary").ToList() is [var only] ? only : null;
+            var counters = summary is not null && doc.Descendants(Trx + "Counters").ToList() is [var single] && single.Parent == summary
+                ? single : null;
+            var summaryOutcome = (string?)summary?.Attribute("outcome");
+            if (counters is null || summaryOutcome is null || !CountersValid(counters)) consistent = false;
+            long reportFailed = 0;
             if (counters is not null)
             {
                 // As the TRX logger writes them: a skipped test is in total but not in executed (notExecuted
@@ -848,19 +906,24 @@ public partial class BuildChecker : IBuildChecker
                 // Outcomes that don't account for every executed test (or exceed them), or more executed or
                 // not-executed tests than the total, are a report that can't vouch for anything
                 if (e > t || p + f != e || Count(counters, "notExecuted") > t - e) consistent = false;
+                // The logger's summary is Completed when nothing failed and Failed otherwise: a summary that
+                // disagrees with the counters is a report that contradicts itself
+                var summaryPassed = summaryOutcome is "Completed" or "Passed" or "Warning";
+                if (summaryPassed == (f > 0)) consistent = false;
                 total += t; passed += p; failed += f; skipped += Math.Max(t - e, 0);
+                reportFailed = f;
             }
 
-            foreach (var result in doc.Descendants(Trx + "UnitTestResult")
-                         .Where(r => (string?)r.Attribute("outcome") is "Failed" or "Error" or "Timeout" or "Aborted"))
+            var failing = doc.Descendants(Trx + "UnitTestResult")
+                .Where(r => (string?)r.Attribute("outcome") is "Failed" or "Error" or "Timeout" or "Aborted").ToList();
+            // A failing result that its own report's counters don't count is a contradiction too
+            if (failing.Count > reportFailed) consistent = false;
+            foreach (var result in failing.Take(BuildCheckResult.MaxListed - failures.Count))
             {
-                if (failures.Count >= BuildCheckResult.MaxListed) break;
                 var message = result.Descendants(Trx + "Message").FirstOrDefault()?.Value ?? (string?)result.Attribute("outcome") ?? "failed";
                 failures.Add(new FailedTest((string?)result.Attribute("testName") ?? "unknown test", Shorten(message)));
             }
         }
-        // A listed failure that the counters don't count is a report that contradicts itself
-        if (failures.Count > failed) consistent = false;
         // No real run has more tests than an int holds: a total that big is a forged report
         if (total > int.MaxValue) consistent = false;
         return new TestCounts(Clamp(total), Clamp(passed), Clamp(failed), Clamp(skipped), failures, consistent);

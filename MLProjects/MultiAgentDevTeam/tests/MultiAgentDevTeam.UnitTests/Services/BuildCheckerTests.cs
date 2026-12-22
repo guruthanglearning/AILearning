@@ -112,6 +112,14 @@ public class BuildCheckerTests : IDisposable
         BuildChecker.FindCustomBuildLogic([new ProjectFile(file, "<x/>"), new ProjectFile("App.csproj", "<Project/>")])
             .Should().Contain(file).And.Contain(reason);
 
+    [Theory]
+    [InlineData("<NuGetPackageRoot>/src/evil/</NuGetPackageRoot>")]
+    [InlineData("<NuGetPackageFolders>/src/</NuGetPackageFolders>")]
+    [InlineData("<ExcludeRestorePackageImports>true</ExcludeRestorePackageImports>")]
+    public void ProjectsMovingTheRestoreImports_AreFound(string property) =>
+        BuildChecker.FindCustomBuildLogic([new ProjectFile("Directory.Build.props", $"<Project><PropertyGroup>{property}</PropertyGroup></Project>")])
+            .Should().Contain("Directory.Build.props");
+
     [Fact]
     public void PlainProjects_HaveNoCustomBuildLogic() =>
         BuildChecker.FindCustomBuildLogic([
@@ -918,7 +926,7 @@ public class BuildCheckerTests : IDisposable
         var folder = Path.Combine(_work, "outcomes");
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "r.trx"),
-            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters total=\"4\" executed=\"3\" passed=\"1\" inconclusive=\"1\" notRunnable=\"1\" notExecuted=\"1\" failed=\"0\"/></ResultSummary></TestRun>");
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary outcome=\"Failed\"><Counters total=\"4\" executed=\"3\" passed=\"1\" inconclusive=\"1\" notRunnable=\"1\" notExecuted=\"1\" failed=\"0\"/></ResultSummary></TestRun>");
 
         var counts = BuildChecker.ParseTestResults(folder);
 
@@ -948,12 +956,39 @@ public class BuildCheckerTests : IDisposable
         var folder = Path.Combine(_work, "real");
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "r.trx"),
-            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary><Counters total=\"3\" executed=\"2\" passed=\"1\" failed=\"1\" error=\"0\" timeout=\"0\" aborted=\"0\" inconclusive=\"0\" passedButRunAborted=\"0\" notRunnable=\"0\" notExecuted=\"0\" disconnected=\"0\" warning=\"0\" completed=\"0\" inProgress=\"0\" pending=\"0\" /></ResultSummary></TestRun>");
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary outcome=\"Failed\"><Counters total=\"3\" executed=\"2\" passed=\"1\" failed=\"1\" error=\"0\" timeout=\"0\" aborted=\"0\" inconclusive=\"0\" passedButRunAborted=\"0\" notRunnable=\"0\" notExecuted=\"0\" disconnected=\"0\" warning=\"0\" completed=\"0\" inProgress=\"0\" pending=\"0\" /></ResultSummary></TestRun>");
 
         var counts = BuildChecker.ParseTestResults(folder);
 
         counts.Consistent.Should().BeTrue();
         counts.Should().BeEquivalentTo(new { Total = 3, Passed = 1, Failed = 1, Skipped = 1 });
+    }
+
+    [Theory]
+    [InlineData("<ResultSummary outcome=\"Failed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "a failed summary with passing counters")]
+    [InlineData("<ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"0\" failed=\"1\"/></ResultSummary>", "a completed summary with a failure")]
+    [InlineData("<ResultSummary><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary>", "no summary outcome")]
+    [InlineData("<ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/><Counters total=\"1\" executed=\"1\" passed=\"0\" failed=\"1\"/></ResultSummary>", "two sets of counters")]
+    [InlineData("<ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary><ResultSummary outcome=\"Failed\"/>", "two summaries")]
+    [InlineData("<Results><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></Results><ResultSummary outcome=\"Completed\"/>", "counters outside the summary")]
+    public void ParseTestResults_AReportThatContradictsItself_IsInconsistent(string body, string what)
+    {
+        var folder = Path.Combine(_work, "contradicts");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"), $"<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\">{body}</TestRun>");
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse(what);
+    }
+
+    [Fact]
+    public void ParseTestResults_FailuresAreMatchedToTheirOwnReport()
+    {
+        // b.trx counts a failure, a.trx lists one it doesn't count: the totals would hide the contradiction
+        var folder = Path.Combine(_work, "perreport");
+        WriteTrx(folder, 1, 1, 0, [("T.Hidden", "boom")], file: "a.trx");
+        WriteTrx(folder, 1, 0, 1, [], file: "b.trx");
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
     }
 
     [Theory]
@@ -1049,7 +1084,7 @@ public class BuildCheckerTests : IDisposable
     private const string RealAssets = """
         {"version":3,
          "targets":{"net10.0":{"xunit.core/2.9.3":{"type":"package","build":{"build/xunit.core.props":{},"build/xunit.core.targets":{}}}}},
-         "libraries":{"xunit.core/2.9.3":{"sha512":"/Kq28fCE7MjOV42YLVRAJzRF0WmEqsmflm0cfpMjGtzQ2lR5mYVj1/i0Y8uDA==","type":"package","path":"xunit.core/2.9.3","files":["build/xunit.core.props"]}},
+         "libraries":{"xunit.core/2.9.3":{"sha512":"/6IgWhFml9eVnMWpnLHi7NzZQdZxiEnTlmHRZpq8Ki8vCkODW3/p9t3t+hsHWEhpLhwbHKOgL4cQ4ABZ2At1pg==","type":"package","path":"xunit.core/2.9.3","files":["build/xunit.core.props"]}},
          "packageFolders":{"/root/.nuget/packages/":{}},
          "project":{"restore":{"projectPath":"/src/tests/G.Tests/G.Tests.csproj","outputPath":"/src/tests/G.Tests/obj/","packagesPath":"/root/.nuget/packages/",
            "configFilePaths":["/root/.nuget/NuGet/NuGet.Config"],"sources":{"https://api.nuget.org/v3/index.json":{}}},
@@ -1061,6 +1096,34 @@ public class BuildCheckerTests : IDisposable
     public void NuGetImportProblem_AcceptsWhatNuGetWrites()
     {
         BuildChecker.NuGetImportProblem(RealProps).Should().BeNull();
+        BuildChecker.NuGetImportProblem(RealProps, definesPackageRoot: true).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("<NuGetPackageRoot Condition=\" '$(NuGetPackageRoot)' == '' \">/root/.nuget/packages/</NuGetPackageRoot>", "", "no package root")]
+    [InlineData("<NuGetPackageRoot Condition=\" '$(NuGetPackageRoot)' == '' \">", "<NuGetPackageRoot Condition=\"false\">", "never set")]
+    [InlineData("<NuGetPackageRoot Condition=\" '$(NuGetPackageRoot)' == '' \">", "<NuGetPackageRoot Condition=\" '$(Configuration)' == 'Nope' \">", "conditional")]
+    [InlineData("<PropertyGroup Condition=\" '$(ExcludeRestorePackageImports)' != 'true' \">\n    <RestoreSuccess", "<PropertyGroup Condition=\"false\">\n    <RestoreSuccess", "group never applies")]
+    public void NuGetImportProblem_RequiresAnUnconditionalPackageRootInProps(string from, string to, string what)
+    {
+        var tampered = RealProps.ReplaceLineEndings("\n").Replace(from, to);
+        tampered.Should().NotBe(RealProps.ReplaceLineEndings("\n"));
+
+        BuildChecker.NuGetImportProblem(tampered, definesPackageRoot: true).Should().NotBeNull(what);
+    }
+
+    [Fact]
+    public void CopyRestoreOutputs_RefusesTargetsWithoutTheirProps()
+    {
+        var from = Path.Combine(_work, "restore");
+        var to = Path.Combine(_work, "src");
+        var obj = Path.Combine(from, "App", "obj");
+        Directory.CreateDirectory(obj);
+        Directory.CreateDirectory(to);
+        File.WriteAllText(Path.Combine(obj, "App.csproj.nuget.g.targets"), RealProps);
+
+        BuildChecker.CopyRestoreOutputs(from, to, ["App/App.csproj"]).Should().Contain("without its .props");
+        Directory.Exists(Path.Combine(to, "App", "obj")).Should().BeFalse();
     }
 
     [Theory]
@@ -1097,6 +1160,12 @@ public class BuildCheckerTests : IDisposable
     [InlineData("""{"targets":{"net10.0":{"x/1":{"compile":{"C:\\evil.dll":{}}}}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../../../etc/G.csproj"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     [InlineData("""{"libraries":{"G/1.0.0":{"type":"project","path":"../../src/G/evil.props"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"packageFolders":{"/root/.nuget/packages/":{}},"project":{"restore":{"path":"../../../etc"}}}""")]
+    [InlineData("""{"targets":{"net10.0":{"x/1":{"path":"../../evil.targets"}}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"path":"x/1","files":["../../evil.targets"]}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"path":"x/1","sha512":"../../evil"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"libraries":{"x/1":{"path":"\\evil"}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
+    [InlineData("""{"targets":{"net10.0":{"x/1":{"compile":{"\\evil.dll":{}}}}},"packageFolders":{"/root/.nuget/packages/":{}}}""")]
     public void AssetsProblem_RejectsOtherPackageFoldersAndPaths(string json)
     {
         BuildChecker.AssetsProblem(RealAssets, "tests/G.Tests").Should().BeNull();

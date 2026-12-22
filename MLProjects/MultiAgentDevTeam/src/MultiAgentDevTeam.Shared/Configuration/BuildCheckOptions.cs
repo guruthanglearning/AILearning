@@ -33,8 +33,8 @@ public class BuildCheckOptions
     public string DockerPath { get; set; } = "docker";
 
     /// <summary>
-    /// Where each check's copy of the project is staged, as a host path. Empty: the system temp folder,
-    /// or, when the service runs in a container (ProjectOutput:HostDrivesPath set), ".madt-build" under
+    /// Where each check's copy of the project is staged, as a host path; it should be a folder only the
+    /// service's user can change. Empty: straight in the system temp folder (madt-build-&lt;name&gt;), or, when the service runs in a container (ProjectOutput:HostDrivesPath set), ".madt-build" under
     /// ProjectOutput:DefaultRoot, because the Docker daemon has to see the folder too.
     /// </summary>
     public string WorkRoot { get; set; } = string.Empty;

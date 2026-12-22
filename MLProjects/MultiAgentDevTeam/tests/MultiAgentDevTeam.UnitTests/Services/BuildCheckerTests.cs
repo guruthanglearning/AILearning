@@ -631,7 +631,7 @@ public class BuildCheckerTests : IDisposable
     {
         var folders = Checker(o => o.WorkRoot = "").WorkFolders("abc")!.Value;
 
-        folders.Local.Should().Be(Path.Combine(Path.GetTempPath(), "madt-build", "abc"));
+        folders.Local.Should().Be(Path.Combine(Path.GetTempPath(), "madt-build-abc"));
         folders.Daemon.Should().Be(folders.Local);
     }
 
@@ -1062,6 +1062,17 @@ public class BuildCheckerTests : IDisposable
         Directory.Exists(root).Should().BeTrue();
         if (!OperatingSystem.IsWindows())
             File.GetUnixFileMode(root).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    [Fact]
+    public void CreateOwnerOnly_RefusesAFolderThatsAlreadyThere()
+    {
+        var root = Path.Combine(_work, "planted");
+        Directory.CreateDirectory(root);
+
+        var act = () => BuildChecker.CreateOwnerOnly(root);
+
+        act.Should().Throw<IOException>().WithMessage("*already exists*");
     }
 
     [Fact]

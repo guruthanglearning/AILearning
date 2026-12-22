@@ -213,10 +213,13 @@ public partial class BuildChecker : IBuildChecker
 
     /// <summary>
     /// Creates the work folder; on Linux or macOS as owner-only (0700), whatever the umask, so nothing written
-    /// into it is readable by other host users at any point. A drive without Unix modes keeps its own.
+    /// into it is readable by other host users at any point. A drive without Unix modes keeps its own. A folder
+    /// (or file) already there isn't used: its name has a fresh GUID, so it was put there by someone else.
     /// </summary>
     public static void CreateOwnerOnly(string root)
     {
+        if (Directory.Exists(root) || File.Exists(root))
+            throw new IOException($"{root} already exists, so it isn't this check's own");
         if (OperatingSystem.IsWindows())
         {
             Directory.CreateDirectory(root);
@@ -748,11 +751,13 @@ public partial class BuildChecker : IBuildChecker
         var hostDrives = _output.HostDrivesPath;
         if (string.IsNullOrEmpty(hostDrives))
         {
-            var root = string.IsNullOrWhiteSpace(_options.WorkRoot)
-                ? Path.Combine(Path.GetTempPath(), "madt-build")
-                : _options.WorkRoot;
-            // The daemon resolves a relative path differently, so both get the absolute one
-            var path = Path.GetFullPath(Path.Combine(root, name));
+            // By default straight in the temp folder under a name nobody can predict, not in a shared parent
+            // folder: another user could create that parent first and rename entries in it while the project
+            // is staged (the temp folder's sticky bit stops them doing that to ours). The daemon resolves a
+            // relative path differently, so both get the absolute one
+            var path = Path.GetFullPath(string.IsNullOrWhiteSpace(_options.WorkRoot)
+                ? Path.Combine(Path.GetTempPath(), "madt-build-" + name)
+                : Path.Combine(_options.WorkRoot, name));
             return (path, path);
         }
 

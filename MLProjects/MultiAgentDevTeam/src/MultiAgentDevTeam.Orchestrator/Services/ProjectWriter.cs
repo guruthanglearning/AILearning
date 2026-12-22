@@ -184,7 +184,8 @@ public partial class ProjectWriter : IProjectWriter
     private static IEnumerable<string> Words(ArtifactType type) =>
         Regex.Matches(type.ToString(), "[A-Z][a-z0-9]*").Select(m => m.Value);
 
-    private static async Task WriteFilesAsync(string root, IEnumerable<ProjectFile> files, CancellationToken ct)
+    /// <summary>Writes each file under <paramref name="root"/>, skipping any that would land outside it; never overwrites.</summary>
+    public static async Task WriteFilesAsync(string root, IEnumerable<ProjectFile> files, CancellationToken ct)
     {
         foreach (var file in files)
         {

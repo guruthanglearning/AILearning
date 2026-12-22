@@ -23,6 +23,7 @@ public class SessionRecord
     public List<TokenUsage> Usage { get; init; } = new();
     public decimal EstimatedCostUsd { get; init; }
     public List<RequirementResult> Requirements { get; init; } = new();
+    public BuildCheckResult? BuildCheck { get; init; }
 }
 
 public class SessionSummary

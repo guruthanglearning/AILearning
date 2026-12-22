@@ -30,6 +30,7 @@ public class OrchestratorService : IOrchestratorService
     private readonly AgentConfiguration _config;
     private readonly ISessionRepository _sessions;
     private readonly IProjectWriter? _projectWriter;
+    private readonly IBuildChecker? _buildChecker;
     private readonly ILogger<OrchestratorService> _logger;
 
     public OrchestratorService(
@@ -37,7 +38,8 @@ public class OrchestratorService : IOrchestratorService
         IOptions<AgentConfiguration> config,
         ISessionRepository sessions,
         ILogger<OrchestratorService> logger,
-        IProjectWriter? projectWriter = null)
+        IProjectWriter? projectWriter = null,
+        IBuildChecker? buildChecker = null)
     {
         var agentList = agents.ToList();
         _pmAgent        = GetAgent(agentList, ArtifactType.Requirements);
@@ -53,6 +55,7 @@ public class OrchestratorService : IOrchestratorService
         _config         = config.Value;
         _sessions       = sessions;
         _projectWriter  = projectWriter;
+        _buildChecker   = buildChecker;
         _logger         = logger;
     }
 
@@ -237,6 +240,18 @@ public class OrchestratorService : IOrchestratorService
                 await Task.WhenAll(parallelTasks);
             }
 
+            // ── Phase 4b: Build & test in a container ─────────────────────────
+            // Real compiler and test output, fed back for fixing before DevOps and Docs describe the code
+            BuildCheckResult? build = null;
+            // The newest check attempted, which may differ from the result that stands (an earlier failure
+            // outlives a revision that couldn't be checked): its inputs and attempt number are the current ones
+            BuildCheckResult? latestCheck = null;
+            var buildHistory = new List<string>();
+            // Once QA has given a test project, every later check of this run must run tests, even if a revision dropped it
+            var testsExpected = new StrongBox<bool>();
+            if (_buildChecker is not null && !ShouldSkip(request, "build") && store.Has(ArtifactType.SourceCode))
+                (build, latestCheck) = await RunBuildCheckAsync(request, store, usage, buildHistory, testsExpected, log, progress, ct);
+
             // ── Phase 5: DevOps ────────────────────────────────────────────────
             if (!ShouldSkip(request, "devops"))
             {
@@ -248,6 +263,17 @@ public class OrchestratorService : IOrchestratorService
                         Context = WithChecklist(checklist,
                             WithTestFileIndex(store, BuildContext(store, ArtifactType.Architecture, ArtifactType.SourceCode)))
                     }, ct);
+            }
+
+            // DevOps files are delivered with the project; if they change what was built, the check is out of date
+            if (build is { Ran: true } && latestCheck is { InputFingerprint: { } checkedInputs }
+                && BuildChecker.Fingerprint(request.Requirement, Contents(store)) != checkedInputs)
+            {
+                await Report(log, progress, "🔨 DevOps changed build files, so the final project is checked again", ct);
+                var recheck = await CheckAsync(request, store, latestCheck.Attempt + 1, testsExpected, log, progress, ct);
+                buildHistory.Add(recheck.Summary());
+                build = Settle(build, recheck, "The final project, with DevOps's files, couldn't be checked again");
+                SaveBuildReport(store, build, buildHistory);
             }
 
             // ── Phase 6: Documentation ─────────────────────────────────────────
@@ -296,6 +322,8 @@ public class OrchestratorService : IOrchestratorService
                 if (claims.Count > 0)
                     context["CoverageClaims"] = string.Join("\n",
                         claims.Select(c => $"- {c.AgentName} / {c.RequirementId}: {c.Evidence}"));
+                if (build is not null)
+                    context["BuildCheck"] = store.GetContent(ArtifactType.BuildReport);
                 if (output is { Written: true })
                     context["ProjectOutput"] = $"The orchestrator wrote these files to {output.Folder}:\n" +
                         string.Join("\n", output.Files.Select(f => $"- {f}"));
@@ -319,6 +347,7 @@ public class OrchestratorService : IOrchestratorService
                     requirements,
                     (verification ?? []).Where(v => v.Status == RequirementStatus.Passed).Select(v => v.Id).ToList(),
                     output.RequestedFolder, output.Folder!, output.Files.Count);
+            requirements = RequirementTracking.ApplyBuildCheck(requirements, build);
             await ReportRequirementsAsync(requirements, log, progress, ct);
 
             // Last, so the Verifier's report is saved with the other artifacts
@@ -343,7 +372,8 @@ public class OrchestratorService : IOrchestratorService
                 AgentLog = log,
                 TotalDuration = stopwatch.Elapsed,
                 Usage = usage,
-                Requirements = requirements
+                Requirements = requirements,
+                BuildCheck = build
             };
         }
         catch (Exception ex)
@@ -437,6 +467,141 @@ public class OrchestratorService : IOrchestratorService
         }
     }
 
+    /// <summary>
+    /// Builds and tests the project; on failure sends the real errors to the Developer (and to QA when
+    /// tests are involved) and checks again, up to the fix budget. Saves the outcome as the Build Report.
+    /// </summary>
+    /// <summary>The build check with its fix rounds: the result that stands, and the newest check attempted.</summary>
+    private async Task<(BuildCheckResult Result, BuildCheckResult Latest)> RunBuildCheckAsync(
+        OrchestratorRequest request, ArtifactStore store, List<TokenUsage> usage, List<string> history,
+        StrongBox<bool> testsExpected, List<string> log, ChannelWriter<string> progress, CancellationToken ct)
+    {
+        // A request can lower the server's budget but not raise it: each round is a paid Developer call
+        var budget = Math.Max(0, _config.BuildCheck.MaxFixAttempts);
+        var maxFixes = Math.Clamp(request.MaxBuildFixAttempts ?? budget, 0, budget);
+        BuildCheckResult? result = null;
+        BuildCheckResult check;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            check = await CheckAsync(request, store, attempt, testsExpected, log, progress, ct);
+            history.Add(check.Summary());
+            // A revision that couldn't be checked doesn't wipe out the failure before it
+            result = result is null ? check : Settle(result, check, "The revised code couldn't be checked");
+
+            if (check.Status is BuildCheckStatus.Skipped or BuildCheckStatus.Passed) break;
+            if (attempt > maxFixes || ShouldSkip(request, "developer"))
+            {
+                await Report(log, progress, maxFixes == 0
+                    ? "⚠️ Build check failed and fixing is turned off — continuing with this version"
+                    : $"⚠️ Still failing after {maxFixes} fix round(s) — continuing with the last version", ct);
+                break;
+            }
+
+            var feedback = result.ToFeedback();
+            await Report(log, progress, $"🔧 Fix round {attempt}: sending the build results back to the developer", ct);
+            await RunAgent(usage, _developerAgent, store, log, progress,
+                new AgentRequest
+                {
+                    Task = "The code you wrote was compiled and its tests were run for real, and it failed. Fix the causes " +
+                           "in the source code. Output the complete implementation again, every file and not only the changed " +
+                           "ones, with your Requirement Coverage section. If a failing test is itself wrong, don't bend the " +
+                           "code to it: the QA engineer fixes the tests.",
+                    Context = BuildContext(store, ArtifactType.Requirements, ArtifactType.Architecture,
+                        ArtifactType.SourceCode, ArtifactType.TestResults),
+                    PreviousFeedback = feedback
+                }, ct);
+
+            if (!ShouldSkip(request, "qa") && store.Has(ArtifactType.TestResults) && InvolvesTests(result, store, request.Requirement))
+                await RunAgent(usage, _qaAgent, store, log, progress,
+                    new AgentRequest
+                    {
+                        Task = "Your tests were compiled and run against the code, and the run failed; the developer has just " +
+                               "revised the code. Update the tests so they compile and are correct for the current code. Output " +
+                               "every test file again, including the test project file, with your Requirement Coverage section. " +
+                               "Keep a test that exposes a real bug in the code; never weaken an assertion just to make it pass.",
+                        Context = BuildContext(store, ArtifactType.Requirements, ArtifactType.SourceCode, ArtifactType.TestResults),
+                        PreviousFeedback = feedback
+                    }, ct);
+        }
+
+        SaveBuildReport(store, result, history);
+        return (result, check);
+    }
+
+    private async Task<BuildCheckResult> CheckAsync(
+        OrchestratorRequest request, ArtifactStore store, int attempt, StrongBox<bool> testsExpected,
+        List<string> log, ChannelWriter<string> progress, CancellationToken ct)
+    {
+        var result = await _buildChecker!.CheckAsync(request.Requirement, store.SessionId, attempt, Contents(store),
+            message => Report(log, progress, message, ct), ct);
+        result = HoldToEarlierTests(result, testsExpected);
+        await Report(log, progress, result.Summary(), ct);
+        return result;
+    }
+
+    /// <summary>
+    /// A check of a revision that dropped QA's test project can't pass with no tests run: once any check of the
+    /// run expected tests, every later one does too. <paramref name="testsExpected"/> carries that across the run.
+    /// </summary>
+    public static BuildCheckResult HoldToEarlierTests(BuildCheckResult result, StrongBox<bool> testsExpected)
+    {
+        if (result.TestsExpected) testsExpected.Value = true;
+        else if (testsExpected.Value && result.Status == BuildCheckStatus.Passed && result.TestsExecuted == 0)
+            return result with
+            {
+                Status = BuildCheckStatus.TestsFailed,
+                TestsExpected = true,
+                Reason = "no tests ran: an earlier version had QA's test project, and this one doesn't"
+            };
+        return result;
+    }
+
+    /// <summary>
+    /// The result that stands after <paramref name="next"/>: normally the newest. When it couldn't run, an
+    /// earlier failure stands (a change nobody could check doesn't clear it), but an earlier pass doesn't:
+    /// it was for files that have since changed, so the outcome is Skipped, with a note about the pass.
+    /// </summary>
+    public static BuildCheckResult Settle(BuildCheckResult last, BuildCheckResult next, string note)
+    {
+        if (next.Ran || !last.Ran) return next;
+        if (last.Status != BuildCheckStatus.Passed)
+            return last with
+            {
+                Reason = string.Join(" ", new[] { last.Reason, $"{note}: {next.Reason}." }.Where(r => !string.IsNullOrEmpty(r)))
+            };
+        return next with
+        {
+            Reason = $"{next.Reason}. An earlier version passed (attempt {last.Attempt}), but the current files weren't checked"
+        };
+    }
+
+    private static void SaveBuildReport(ArtifactStore store, BuildCheckResult result, List<string> history) =>
+        store.Set(new Artifact
+        {
+            Type = ArtifactType.BuildReport,
+            Content = result.ToMarkdown(history),
+            Author = "Build Check",
+            Status = result.Status is BuildCheckStatus.BuildFailed or BuildCheckStatus.TestsFailed
+                ? ArtifactStatus.Rejected : ArtifactStatus.Approved
+        });
+
+    private static Dictionary<ArtifactType, string> Contents(ArtifactStore store) =>
+        store.All.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Content);
+
+    /// <summary>Tests failed, or a compile error is in one of QA's files (paths as the build check staged them).</summary>
+    public static bool InvolvesTests(BuildCheckResult result, ArtifactStore store, string requirement)
+    {
+        if (result.Status == BuildCheckStatus.TestsFailed) return true;
+        var testFiles = BuildChecker.StagedFiles(requirement,
+                new Dictionary<ArtifactType, string> { [ArtifactType.TestResults] = store.GetContent(ArtifactType.TestResults) })
+            .Select(f => f.Path)
+            .ToList();
+        // "tests/A.cs(3,1): error ..." or "tests/A.csproj : error ...", not "tests/A.cs.bak"
+        return result.Errors.Any(e => testFiles.Any(f =>
+            e.StartsWith(f, StringComparison.OrdinalIgnoreCase) && e.Length > f.Length && e[f.Length] is '(' or ' ' or ':'));
+    }
+
     private async Task PersistSessionAsync(ArtifactStore store, OrchestratorResponse response)
     {
         try
@@ -454,7 +619,8 @@ public class OrchestratorService : IOrchestratorService
                 ErrorMessage = response.ErrorMessage,
                 Usage = response.Usage,
                 EstimatedCostUsd = response.EstimatedCostUsd,
-                Requirements = response.Requirements
+                Requirements = response.Requirements,
+                BuildCheck = response.BuildCheck
             };
 
             await _sessions.SaveAsync(record);

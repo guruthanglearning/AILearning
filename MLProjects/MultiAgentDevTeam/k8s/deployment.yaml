@@ -25,6 +25,7 @@ spec:
         runAsUser: 10001        # appuser in docker/Dockerfile, which owns /app/sessions
         runAsGroup: 10001
         fsGroup: 10001          # lets appuser write to the sessions volume
+        supplementalGroups: [0] # the Docker socket is root:root 660
       volumes:
         - name: sessions
           persistentVolumeClaim:
@@ -34,6 +35,13 @@ spec:
           hostPath:
             path: /run/desktop/mnt/host
             type: Directory
+        # Build check: the docker CLI in the pod starts build containers on Docker Desktop's engine, which
+        # runs this cluster's node too. Root-equivalent on the Docker Desktop VM; acceptable for this local
+        # tool. To opt out, remove this volume and its mount and set AgentConfiguration__BuildCheck__Enabled to "false"
+        - name: docker-sock
+          hostPath:
+            path: /var/run/docker.sock
+            type: Socket
       containers:
         - name: orchestrator
           image: multi-agent-dev-team:latest
@@ -45,6 +53,8 @@ spec:
               mountPath: /app/sessions
             - name: host-drives
               mountPath: /host
+            - name: docker-sock
+              mountPath: /var/run/docker.sock
           envFrom:
             - configMapRef:
                 name: agent-config

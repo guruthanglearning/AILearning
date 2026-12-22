@@ -53,6 +53,9 @@ public class OrchestratorRequest
     public List<string> SkipAgents { get; init; } = new();
     public string? StartFromAgent { get; init; }
     public int MaxReviewLoops { get; init; } = 3;
+
+    /// <summary>Fix rounds after a failed build check; null uses AgentConfiguration:BuildCheck:MaxFixAttempts, 0 only reports.</summary>
+    public int? MaxBuildFixAttempts { get; init; }
 }
 
 public class OrchestratorResponse
@@ -73,6 +76,9 @@ public class OrchestratorResponse
 
     /// <summary>One result per tracked requirement; empty when nothing could be tracked.</summary>
     public List<RequirementResult> Requirements { get; init; } = new();
+
+    /// <summary>The last build-and-test check; null when the check isn't wired in.</summary>
+    public BuildCheckResult? BuildCheck { get; init; }
 
     /// <summary>Null when no requirements were tracked; otherwise false if any was not met.</summary>
     public bool? RequirementsMet => Requirements.Count == 0

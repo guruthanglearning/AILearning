@@ -60,6 +60,8 @@ builder.Services.AddTransient<IAgent, VerifierAgent>();
 // ── Orchestrator + Session Repository ─────────────────────────────────────────
 builder.Services.AddSingleton<ISessionRepository, FileSessionRepository>();
 builder.Services.AddSingleton<IProjectWriter, ProjectWriter>();
+builder.Services.AddSingleton<IProcessRunner, ProcessRunner>();
+builder.Services.AddSingleton<IBuildChecker, BuildChecker>();
 builder.Services.AddTransient<IOrchestratorService, OrchestratorService>();
 
 // ── Rate Limiting ──────────────────────────────────────────────────────────────
@@ -135,7 +137,7 @@ app.MapPost("/api/run", async (OrchestratorRequest request, IOrchestratorService
 })
 .WithName("RunPipeline")
 .WithSummary("Submit a software requirement — returns all artifacts when pipeline completes")
-.WithDescription("Runs the full pipeline: PM → Architect → Developer → Reviewer → QA + Security → DevOps → Docs → Verifier")
+.WithDescription("Runs the full pipeline: PM → Architect → Developer → Reviewer → QA + Security → Build check → DevOps → Docs → Verifier")
 .Produces<OrchestratorResponse>(200)
 .ProducesProblem(400)
 .ProducesProblem(500)

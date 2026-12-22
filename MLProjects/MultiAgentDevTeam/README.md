@@ -1,6 +1,6 @@
 # Multi-Agent Dev Team
 
-An AI-powered software engineering team built in **C# .NET 10**, orchestrated via the **Anthropic Claude API**. Submit a plain-English requirement and receive a complete software package — requirements, architecture, source code, tests, security report, deployment config, and documentation — all produced by a team of specialised AI agents.
+An AI-powered software engineering team built in **C# .NET 10**, orchestrated via the **Anthropic Claude API**. Submit a plain-English requirement and receive a complete software package — requirements, architecture, source code, tests, security report, deployment config, and documentation — all produced by a team of specialised AI agents. The generated code is compiled and its tests run in a Docker sandbox, and real compiler and test failures go back to the agents to fix.
 
 ---
 
@@ -10,6 +10,7 @@ An AI-powered software engineering team built in **C# .NET 10**, orchestrated vi
 - [Architecture](#architecture)
 - [Agent Roles](#agent-roles)
 - [Requirement Tracking](#requirement-tracking)
+- [Build & Test Check](#build--test-check)
 - [Project Output](#project-output)
 - [Orchestration Patterns](#orchestration-patterns)
 - [Prerequisites](#prerequisites)
@@ -69,6 +70,11 @@ USER (HTTP POST /api/run)
 │           QA Agent  Security Agent                             │
 │           └───────────┴─────────────┘                          │
 │                │                                               │
+│  Phase 4b: Build check (Docker) ─────► build-report.md         │
+│           dotnet build + dotnet test; on failure the real      │
+│           errors go back to Developer (+ QA), max 2 rounds;    │
+│           checked again if DevOps changes build files          │
+│                │                                               │
 │  Phase 5: DevOps Agent ──────────────► Dockerfile + CI/CD      │
 │                │                                               │
 │  Phase 6: Docs Agent ────────────────► README + API docs       │
@@ -95,6 +101,7 @@ Shared Artifact Store (in-memory per request session):
   review_notes   ← written by Reviewer Agent
   test_results   ← written by QA Agent
   security_report← written by Security Agent
+  build_report   ← written by the Build Check (not an agent)
   deployment     ← written by DevOps Agent
   documentation  ← written by Docs Agent
   verification   ← written by Verifier Agent
@@ -129,8 +136,9 @@ Every run checks that each instruction in the request was actually carried out, 
    If the request names no platform, the PM adds the team default (C# on .NET 10) as a requirement.
 2. **Coverage claims.** Developer, QA, DevOps and Docs end their output with a `## Requirement Coverage` section that maps each id to the file or test that satisfies it, or `N/A` with a reason.
 3. **Coverage gate.** If the Developer leaves a `code` requirement unclaimed, the orchestrator sends it straight back with the missing items, before paying for a review. This uses the same retry budget as review rejections.
-4. **Verifier.** The Acceptance Verifier (Sonnet) reads the original request word for word, the checklist, the claims and the artifacts. It marks each requirement `passed`, `failed` or `manual`, and adds a `MISSED-n` entry for any instruction the checklist dropped.
-5. **Result.** The run log ends with one line per requirement, and the response and saved session carry `requirements` plus `requirementsMet`. Both UIs show the results as a table.
+4. **Verifier.** The Acceptance Verifier (Sonnet) reads the original request word for word, the checklist, the claims, the artifacts and the [build check](#build--test-check) results. It marks each requirement `passed`, `failed` or `manual`, and adds a `MISSED-n` entry for any instruction the checklist dropped. Real build results outrank its reading of the code: a failing test fails the requirement it checks, and a coverage target is judged by the measured coverage.
+5. **Build results.** The orchestrator applies the build check itself too, whatever the Verifier says (manual verdicts included): if the project doesn't build, every `code` and `test` requirement is failed, and if no test ran (none found, or all skipped), every `test` requirement is.
+6. **Result.** The run log ends with one line per requirement, and the response and saved session carry `requirements` plus `requirementsMet`. Both UIs show the results as a table.
 
 | Status | Meaning |
 |---|---|
@@ -143,13 +151,60 @@ A run with failed requirements still returns `success: true`, because the artifa
 
 ---
 
+## Build & Test Check
+
+Reading the code isn't proof that it works, so after QA and Security the orchestrator compiles the generated project and runs its tests for real, in throwaway Docker containers. No agent is involved: it's `dotnet build` and `dotnet test`.
+
+1. **Screen.** Project files with custom MSBuild logic (`<Target>`, `<Exec>`, `<UsingTask>`, `<Import>`, `InitialTargets`, `*.targets`, `*.rsp`) or their own NuGet sources (`NuGet.Config`, `RestoreSources`, ...) aren't built: restore evaluates them while the network is on. Nor are projects that set `NuGetPackageRoot`, `NuGetPackageFolders` or `ExcludeRestorePackageImports`, which would move the restore imports of step 3, or the SDK's import hooks (`DirectoryBuildPropsPath`/`DirectoryBuildTargetsPath`, `CustomBefore*`/`CustomAfter*`, `BaseIntermediateOutputPath`, `MSBuildProjectExtensionsPath`, extension paths, `ImportByWildcard*`, `LanguageTargets`, and any property named `*Targets`, `*Props`, `*TargetsPath` or `*PropsPath`, such as `CodeAnalysisTargets`), which would point imports elsewhere; that name an SDK other than the usual `Microsoft.NET.Sdk` family (`Sdk="..."`, `<Sdk>`, or `msbuild-sdks` in `global.json`, read as parsed JSON), since restore would download and run it; that reference anything but a plain `.csproj` path (restore evaluates every referenced project, whatever it's called); or that aren't valid XML. The SDK and reference checks read the parsed XML, so attribute order, quoting and entities can't hide either. `*.user` files, which MSBuild imports like `.targets`, are refused too. Every staged file that is an MSBuild project (XML with a `<Project>` root, read from the bytes as written, byte-order mark included, with a DTD skipped as MSBuild skips it), whatever its extension, is screened the same way as a `.csproj`, so a hook the list above misses can still only reach screened files. The check reports `Skipped` with the file and the reason. Plain SDK-style projects, the kind the agents write, pass. The screen is a list of known constructs, not proof that a project is harmless; the limits in steps 3 and 4 are what contain it.
+2. **Stage.** Every `### File:` block from the Developer and QA goes into a work folder: `%TEMP%\madt-build-<session>-<attempt>-<guid>-<random>` (`$TMPDIR` on Linux/macOS) when the service runs on the host, created straight in the temp folder by the OS, exclusively and under a name nobody can predict (`Directory.CreateTempSubdirectory`, mkdtemp on Linux/macOS), never in a shared parent another user could create first; under a configured root a folder already at that path is refused, `C:\Temp\.madt-build\...` in Docker or Kubernetes. The folder has `src/` (the project, writable), `check/` (the scripts and a generated `BuildCheck.slnx` listing **every** `.csproj`, read-only) `build-out/` (the build log) and `out/` (the test run's log and reports), plus `restore/` and `restore-out/` for step 3. On a Linux or macOS host, the writable folders are opened to every user and `check/` is made readable by every user before a container starts, whatever the service's umask, because the container's root has no capabilities and can't otherwise use folders owned by the service's user; the work folder above them is created owner-only before anything is written into it, so other host users can't reach them at any point. A `BuildCheck:WorkRoot` you set, and `C:\Temp\.madt-build` in Docker/Kubernetes, are used as they are, so they should be folders only the service's user can change. A solution the agents wrote is ignored, so a test project left out of it is still built and run.
+3. **Restore** in a container from `mcr.microsoft.com/dotnet/sdk:10.0`, with network access for NuGet. NuGet is given one package source (`--source`, `BuildCheck:PackageSource`, nuget.org by default) in place of any the project names, and packages go into a Docker volume of this check's own (`madt-build-pkgs-<guid>`), never shared with another check and removed afterwards (best effort; see Notes). Packages are downloaded again for every check. Restore works on its own copy of the project (`restore/`, log in `restore-out/`) and never sees `src/` or `out/`, so it can't change the source files that are built or leave test reports behind. What a `--no-restore` build needs from each project's `obj/` is then copied into `src/`: `project.assets.json` and that project's `<name>.csproj.nuget.g.props`/`.targets` imports (no other names, so at most three files per project), as plain files within the per-file and total size limits, never through a link. They came from a container with network access, so each must look exactly like what NuGet writes, or the check is `Skipped` and nothing is copied. Each `.props`/`.targets` is first streamed to count its XML nodes, within the same limit as test reports (step 5), before it's loaded; `project.assets.json` is checked as JSON. The imports may hold only NuGet's own properties, with `NuGetPackageRoot`, `NuGetPackageFolders`, `SourceRoot` and `Pkg*` package paths pinned to the container's package folder (`/root/.nuget/packages/`), and imports of `$(NuGetPackageRoot)` plus a relative path (no `..` segment, and no `%`, since MSBuild would unescape `%2E%2E` to `..`); no property functions (static, instance or registry), indexers or item transforms (every `$(` must be a bare `$(Name)`), checked on the decoded values. Each `.props` file must set `NuGetPackageRoot` before any import, under no condition but NuGet's own two, and a `.targets` file is copied only with its `.props`; since the project files can't set the root (step 1), every import resolves inside the package folder. The assets file must name only that package folder; every library needs a path inside it (or, for a project reference, a `.csproj` inside the project) and, for a package, a hash that is a base64 SHA-512; and every other path in it (outside `logs`), top-level names included, whatever its key, must be relative without `..` or a leading backslash, a package source URL, or under `/src/`, `/root/.nuget/` or `/usr/share/dotnet/`. This doesn't make restore harmless: the packages it downloaded, and the build logic they ship, are still used by step 4, and the pinned source is what bounds them.
+4. **Build, then test**, each in its own container with **no network** and the check's packages mounted **read-only**: `dotnet build --no-restore` in one, then, only if it succeeded, `dotnet test --no-build --logger trx --collect:"XPlat Code Coverage"` in the next. Separate containers mean whether the build succeeded is the build container's own exit code, which nothing the project runs later can fake. All three containers run with `--cap-drop ALL`, `no-new-privileges`, 2 CPUs, 2 GB of memory, a process limit and a 10-minute timeout, so generated code never runs on your machine. A cancelled run removes its container (best effort: a failed `docker rm -f` is logged, as for the package volume).
+5. **Read the results.** Each container writes to its own output folder (`restore-out/`, `build-out/`, `out/`), and only the test container's is read for test results and coverage, so reports left by code run during restore or the build are never counted. Whether the build and `dotnet test` succeeded comes from each container's exit code, set by its read-only script, so generated code can't turn a failure into a pass by rewriting files. The details: compiler errors (`file(line,col): error CSxxxx`) from `build-out/`, then from `out/` TRX test results (counts, and the failing tests with their messages) and Cobertura coverage, merged line by line across test projects (by each file's full path, source root and filename joined) (measured when the test project references `coverlet.collector`). The tests could in principle alter those reports, so the counts are checked to add up, as the TRX logger writes them: every TRX report must have a `TestRun` root with one `ResultSummary` (the only one anywhere in the file) holding its only counters, with `total`, `executed` and outcome counts that are valid numbers; skipped tests are `total` minus `executed`; every executed test must have exactly one outcome (passed, failed or another failing outcome), and every listed result one of the TRX outcomes; the summary's outcome must be exactly `Completed` when nothing failed and exactly `Failed` otherwise; and the report may not list any outcome (passed, warning, failed, timeout, ...) more often than its own counter for that outcome counts it, nor more skipped tests than it counts. A TRX file that is missing them, contradicts itself, or can't be read at all (broken, oversized, empty, past the limits) fails the run, and none of its counts, test names or coverage are reported, so it can't stand in for tests that ran; so does a folder under `out/tests` that can't be listed or lies deeper than the search goes, since it may hold a report. (Coverage copies in coverlet's `In` folders are skipped as duplicates; a TRX is read wherever it is.) Reports and logs are read within size, count, depth, XML node and nesting-depth (checked while streaming, before a report is loaded) and line limits, never through links (a link anywhere under `out/tests`, or `out/tests` itself a link or a file, counts as an unreadable report, so the run fails), and only when they are non-empty plain files, so a named pipe left in `out/` can't stall the orchestrator. A coverage report that can't be read is left out.
+6. **Fix.** On failure, the Developer gets the real errors and failing tests and rewrites the code; when tests are involved (a failing test or a compile error in a test file), QA then updates the tests. Then the project is checked again, up to `MaxFixAttempts` rounds (default 2). After the last round the pipeline carries on with the last version. If a revised version can't be checked (for example the Developer dropped the `.csproj`), the earlier failure stands.
+7. **Re-check after DevOps.** DevOps runs after the check. If its files change anything (any file except ones named `Dockerfile` or `.dockerignore`, and `.yml`, `.yaml` and `.md` files under `.github/`, matched in any casing; a project or source file there still counts, and so does renaming a file by case alone), the final file set is checked once more, without a fix round, so the reported result is for the project that's delivered. The excluded files are assumed not to change what the build and tests do: a test that reads the `Dockerfile` itself, say, would not be re-run when only DevOps changed it. If that re-check can't run, an earlier failure stands, but an earlier pass doesn't: the result is `Skipped`, with a note that an earlier version passed. The re-check follows a check that ran; if the first check was skipped (no Docker, custom build logic, or no `.csproj` yet), DevOps's files don't start one, and the result stays `Skipped`.
+8. **Report.** The run log gets one line per check, such as `🔨 Build check (attempt 1): build ✅ · tests 12/12 passed · coverage 84.2%`. The `BuildReport` artifact (`artifacts/build-report.md`) has the details of the result that stands (the first 25 errors and failing tests, names and messages cut to 300 characters), the number of checks run, and one summary line per check, a skipped result included. The response and saved session carry that result as `buildCheck`: normally the last check, or the earlier failure when a later check couldn't run (its `reason` says so). The Verifier gets the report.
+
+How it reaches the requirement results: if the project doesn't build, the orchestrator fails every `code` and `test` requirement itself, and if no test ran (none found, or all skipped), every `test` requirement. Which requirement a failing test belongs to is judged by the Verifier.
+
+| Outcome | Meaning |
+|---|---|
+| `Passed` | Builds, and every test that ran passed. When QA wrote a test project, at least one test must have run, also in a later fix round or re-check whose files no longer have it |
+| `BuildFailed` | Restore or compile failed (or timed out, or ran out of memory), so no tests ran |
+| `TestsFailed` | Builds, but tests failed, crashed or timed out, or QA's tests were never run (none found, all skipped, or the test container didn't start) |
+| `Skipped` | Didn't run: turned off, no `.csproj` in the output, two `.csproj` files in one folder (they'd share one `obj/project.assets.json`), custom MSBuild logic (step 1), or Docker isn't available. The run carries on, and the Verifier is told the code wasn't compiled |
+
+With `skipAgents: ["build"]` there's no check at all: `buildCheck` is `null` and there's no Build Report.
+
+Notes:
+- **Docker is needed:** Docker Desktop running for local runs. Docker Compose and Kubernetes mount the host's Docker socket into the orchestrator, which starts the build containers beside itself (see [Docker](#option-2--docker)). The first check pulls the SDK image (about 1.3 GB on disk), which can take a few minutes.
+- **Cost:** a check takes about 30 s to a few minutes; each fix round is one more Developer call (Opus), plus a QA call when tests are involved. `MaxFixAttempts` is the most a run can use: a request's `maxBuildFixAttempts` can lower it (`0` only reports) but not raise it.
+- **Not re-run after a fix round:** the Reviewer and the Security agent saw the version before the fix.
+- **Restore has network access.** It's the one step that does. `PackageSource` is the NuGet source restore uses, not a network allowlist: the container itself can reach the network, and the step 1 screen only catches known MSBuild constructs.
+- **No disk quota.** The containers have CPU, memory, process and time limits, but nothing caps how much they write to the work folder or the package volume. Removing the package volume is attempted after every check (a failure is logged), and the work folder is deleted unless `KeepWorkFolders` is on.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `BuildCheck:Enabled` | `true` | Turn the check off |
+| `BuildCheck:MaxFixAttempts` | `2` | Fix rounds after a failed check, and the most a request may ask for; `0` only reports |
+| `BuildCheck:Image` | `mcr.microsoft.com/dotnet/sdk:10.0` | SDK image the project is built in |
+| `BuildCheck:TimeoutSeconds` | `600` | Limit for each container (restore, build, test) |
+| `BuildCheck:PullTimeoutSeconds` | `1200` | Limit for pulling the image the first time |
+| `BuildCheck:Cpus` / `BuildCheck:Memory` | `2` / `2g` | Container limits |
+| `BuildCheck:PackageSource` | `https://api.nuget.org/v3/index.json` | The NuGet source restore uses, in place of the project's (not a network allowlist) |
+| `BuildCheck:DockerPath` | `docker` | The docker CLI |
+| `BuildCheck:WorkRoot` | empty | Where checks are staged, as a host path (a folder only the service's user can change); empty uses the defaults above |
+| `BuildCheck:DaemonDrivesPath` | `/run/desktop/mnt/host` | Where the Docker daemon sees the host's drives (used in containers) |
+| `BuildCheck:KeepWorkFolders` | `false` | Keep each staged copy, with its logs and reports in `restore-out/`, `build-out/` and `out/`, for debugging |
+
+---
+
 ## Project Output
 
 After the Docs phase the orchestrator writes the generated project to disk, so you get a codebase you can open, build and run, not just text.
 
 - **Where:** the first Windows folder path in the request, such as `D:\Temp\MyApp` (quote it if it contains spaces). If the request names none, a new folder under `ProjectOutput:DefaultRoot` (`C:\Temp` by default), named after the request plus the session id, such as `C:\Temp\todo-rest-api-authentication-1a2b3c4d`.
 - **What:** every `### File: path` block from the Developer, QA and DevOps output, at its relative path (a later agent wins if two write the same file). The `artifacts/` folder is reserved for the artifact files below.
-- **Artifacts:** after the Verifier, every artifact is saved as its own Markdown file in `artifacts/`: `requirements.md`, `architecture.md`, `source-code.md`, `review-notes.md`, `test-results.md`, `security-report.md`, `deployment-config.md`, `documentation.md` and `verification-report.md` (empty ones are skipped). They go inside the project folder, so they are saved only when the run wrote project files: a run whose output has no `### File:` blocks, or with `ProjectOutput:Enabled` off, writes no folder and no artifacts.
+- **Artifacts:** after the Verifier, every artifact is saved as its own Markdown file in `artifacts/`: `requirements.md`, `architecture.md`, `source-code.md`, `review-notes.md`, `test-results.md`, `security-report.md`, `build-report.md`, `deployment-config.md`, `documentation.md` and `verification-report.md` (empty ones are skipped). They go inside the project folder, so they are saved only when the run wrote project files: a run whose output has no `### File:` blocks, or with `ProjectOutput:Enabled` off, writes no folder and no artifacts.
 - **Artifacts page:** `artifacts/index.html` lists the artifacts as collapsed sections. Expanding one renders its `.md` file, collapsing it closes it, and *Expand all* / *Collapse all* toggle them together. Open it straight from disk in Edge; it works offline. A page opened from disk can't read other files, so it carries a copy of each `.md` file made when they were written. Served over http (for example `npx serve artifacts`), it reads the `.md` files themselves. Artifact text is always shown as text, never run as HTML.
 - **Never overwrites:** if the folder already has files, the project goes into a new subfolder inside it, and every file is created new, so an existing one is never replaced. File paths that are absolute or use `..` are skipped, and a requested folder that uses `..` is refused.
 - **Result:** the run log shows `📁 Wrote N files to <folder>`, and a requirement to create the project in the requested folder passes with that as evidence, provided the Verifier (which is told what was written) passed it and it asks for nothing more. Building, running, opening or deleting stay manual steps.
@@ -186,7 +241,7 @@ Developer ──► Reviewer ──► [APPROVED]
                     ┌───────────┴───────────┐
                  QA Agent           Security Agent   ← run in parallel
                     └───────────┬───────────┘
-                       DevOps → Docs → Verifier
+              Build check → DevOps → Docs → Verifier
 ```
 
 Best for: large tasks where time efficiency matters.
@@ -208,12 +263,27 @@ Best for: production-grade output with strict quality gates. This is the default
 
 ---
 
+### Pattern 4 — Execution Feedback Loop
+The [build check](#build--test-check) compiles the code and runs the tests; real failures go back to the Developer (and QA when tests are involved), up to `MaxFixAttempts` times.
+
+```
+QA + Security ──► Build & test (Docker) ──► [PASSED] ──► DevOps
+                         │
+                     [FAILED]
+                         │
+          Developer fix (+ QA fix) ──► Build & test again
+```
+
+Best for: catching what a reviewer can't see by reading: compile errors, wrong test expectations, runtime failures.
+
+---
+
 ## Prerequisites
 
 | Tool | Version | Purpose |
 |---|---|---|
 | .NET SDK | 10.0+ | Build and run |
-| Docker Desktop | Latest | Docker + Kubernetes |
+| Docker Desktop | Latest | Docker + Kubernetes, and the [build check](#build--test-check) |
 | kubectl | Any | Kubernetes CLI |
 | Anthropic API Key | — | Claude API access |
 
@@ -238,6 +308,8 @@ All configuration is via environment variables or `appsettings.json`.
 | `AgentConfiguration__Agents__{Agent}__Effort` | No | Override one agent's effort: `low`, `medium`, `high`, `xhigh` or `max` |
 | `AgentConfiguration__Agents__{Agent}__MaxTokens` | No | Override one agent's output budget (thinking included) |
 | `AgentConfiguration__Agents__{Agent}__CacheContext` | No | Mark the agent's context for prompt caching (`true`/`false`) |
+| `AgentConfiguration__BuildCheck__Enabled` | No | Compile and test the generated project in Docker (default: `true`); all `BuildCheck` settings are in [Build & Test Check](#build--test-check) |
+| `AgentConfiguration__BuildCheck__MaxFixAttempts` | No | Fix rounds after a failed build check (default: `2`) |
 
 `{Agent}` is one of `PM`, `Architect`, `Developer`, `Reviewer`, `QA`, `Security`, `DevOps`, `Docs`, `Verifier`.
 
@@ -337,6 +409,8 @@ Access:
 
 Saved sessions live in the `docker_sessions` volume, so they survive rebuilds and `-Down`. To delete them: `docker volume rm docker_sessions`.
 
+For the [build check](#build--test-check), `docker-compose.yml` mounts the host's Docker socket (`/var/run/docker.sock`) and adds the container user to group `0`, which owns the socket. The orchestrator image includes the docker CLI and starts the build containers on the host's Docker, beside itself. That's root-level access to the Docker Desktop VM, acceptable for a local tool. To opt out, remove the mount and `group_add` and set `AgentConfiguration__BuildCheck__Enabled=false`.
+
 ---
 
 ### Option 3 — Kubernetes (Docker Desktop)
@@ -353,6 +427,8 @@ Saved sessions live in the `docker_sessions` volume, so they survive rebuilds an
 ```
 
 Saved sessions live in the `sessions` PersistentVolumeClaim (`k8s/pvc.yaml`), so they survive pod restarts and redeploys. `-Down` deletes the namespace and the sessions with it.
+
+For the [build check](#build--test-check), `k8s/deployment.yaml` mounts the node's Docker socket (`hostPath: /var/run/docker.sock`) and adds group `0` to the pod (`supplementalGroups`). On Docker Desktop that's the same Docker engine that runs the cluster, so the build containers start beside the pod and see the work folder through `/run/desktop/mnt/host`. This needs Docker Desktop's Kubernetes with the Docker engine as the node. To opt out, remove the `docker-sock` volume and mount and set `AgentConfiguration__BuildCheck__Enabled` to `"false"` in `k8s/configmap.yaml`.
 
 Access, through Docker Desktop's ingress-nginx controller (`k8s/ingress.yaml`):
 - UI: http://app.multiagentdevteam.local
@@ -552,8 +628,9 @@ Request body:
 | Field | Type | Description |
 |---|---|---|
 | `requirement` | string (required) | Plain English description of what to build |
-| `skipAgents` | string[] | Agents to skip: `pm`, `architect`, `developer`, `reviewer`, `qa`, `security`, `devops`, `docs`, `verifier` |
+| `skipAgents` | string[] | Agents to skip: `pm`, `architect`, `developer`, `reviewer`, `qa`, `security`, `devops`, `docs`, `verifier`; `build` skips the [build check](#build--test-check) |
 | `maxReviewLoops` | int | Max Developer→Reviewer retry cycles (default: 3) |
+| `maxBuildFixAttempts` | int | Fix rounds after a failed build check (default and maximum: `BuildCheck:MaxFixAttempts`, 2); `0` only reports |
 
 Response:
 ```json
@@ -567,6 +644,7 @@ Response:
     "ReviewNotes": "APPROVED\n...",
     "TestResults": "### File: tests/...",
     "SecurityReport": "# Security Report\n...",
+    "BuildReport": "# Build & Test Report\n...",
     "DeploymentConfig": "### File: Dockerfile\n...",
     "Documentation": "# README\n...",
     "VerificationReport": "| id | status |\n..."
@@ -588,9 +666,26 @@ Response:
       "source": "Product Manager"
     }
   ],
-  "requirementsMet": true
+  "requirementsMet": true,
+  "buildCheck": {
+    "status": "Passed",
+    "reason": null,
+    "attempt": 2,
+    "target": "BuildCheck.slnx",
+    "errors": [],
+    "testsTotal": 12,
+    "testsPassed": 12,
+    "testsFailed": 0,
+    "testsSkipped": 0,
+    "testsExecuted": 12,
+    "failedTests": [],
+    "coveragePercent": 84.2,
+    "duration": "00:00:41.2000000"
+  }
 }
 ```
+
+`buildCheck` is the result that stands at the end of the run (`status`: `Passed`, `BuildFailed`, `TestsFailed` or `Skipped`): normally the last check, but a check that couldn't run doesn't replace an earlier result outright: when a fix round's revision can't be checked, the earlier failure stands, and when the re-check after DevOps can't run, an earlier failure stands while an earlier pass becomes `Skipped` with a note (see [Build & Test Check](#build--test-check)). `null` when the check was skipped with `skipAgents: ["build"]` or there was no source code.
 
 ---
 
@@ -623,7 +718,12 @@ dotnet test tests/MultiAgentDevTeam.IntegrationTests
 
 # Run with verbose output
 dotnet test -v normal
+
+# Also run the build check against real Docker (pulls the .NET SDK image; ~1 min)
+$env:MADT_DOCKER_TESTS = "1"; dotnet test tests/MultiAgentDevTeam.IntegrationTests --filter BuildCheckerDockerTests
 ```
+
+Unit and integration tests never start Docker: the build check is tested through a fake `IProcessRunner`, and the orchestrator through a mocked `IBuildChecker`. `BuildCheckerDockerTests` builds three small generated projects for real (one passing, one with a compile error, one with a failing test). It only runs with `MADT_DOCKER_TESTS=1`; otherwise its tests return at once.
 
 Coverage report is generated in `TestResults/` as Cobertura XML.
 
@@ -638,11 +738,13 @@ MultiAgentDevTeam/
 │   │   ├── Agents/BaseAgent.cs            # Abstract agent — calls Claude API
 │   │   ├── Configuration/AgentConfig.cs   # Configuration model
 │   │   ├── Interfaces/IAgent.cs           # Agent contract
-│   │   └── Models/                        # Artifact, ArtifactStore, Request/Response
+│   │   └── Models/                        # Artifact, ArtifactStore, Request/Response, BuildCheckResult
 │   │
 │   ├── MultiAgentDevTeam.Orchestrator/    # ASP.NET Core API + pipeline
 │   │   ├── Services/OrchestratorService.cs# Full pipeline with feedback loops
 │   │   ├── Services/ProjectWriter.cs      # Writes the generated project and artifacts/ to disk
+│   │   ├── Services/BuildChecker.cs       # Builds and tests the project in Docker, parses the results
+│   │   ├── Services/ProcessRunner.cs      # Runs the docker CLI (behind IProcessRunner for tests)
 │   │   ├── Services/ArtifactPage.cs       # Builds artifacts/index.html from ArtifactPage.html
 │   │   ├── Program.cs                     # DI, routing, Swagger
 │   │   └── appsettings.json
@@ -699,14 +801,14 @@ MultiAgentDevTeam/
 | Limitation | Mitigation |
 |------------|------------|
 | Agents can hallucinate file paths | `ProjectWriter` skips absolute and `..` paths and never writes into a folder that already has files |
-| Generated code may not execute without a real runtime | Run in a sandbox (Docker container) |
+| Generated code may not compile or pass its tests | The [build check](#build--test-check) builds and tests it in a Docker sandbox and sends real failures back for fixing; it doesn't start the app or call its endpoints |
 | Context grows large in long sessions | Summarise artifacts before passing to next agent |
 | Circular loops if reviewer always rejects | `MaxReviewLoops` cap enforced by Orchestrator |
 | Agents may duplicate work | Orchestrator deduplicates artifact keys via `ArtifactStore` |
 
 ### Guardrails to Consider When Extending
 
-- **Sandboxed execution** — run all shell commands inside Docker, never on the host machine
+- **Sandboxed execution** — the build check already builds and tests generated code inside Docker; anything that runs the generated app should do the same, never on the host machine
 - **Token budget** — cap each agent's response to avoid runaway API costs
 - **Human-in-the-loop** — pause before DevOps agent pushes to real infrastructure
 - **Output validation** — parse and validate structured agent outputs before passing downstream

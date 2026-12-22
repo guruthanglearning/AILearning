@@ -43,6 +43,14 @@ public class VerifierAgent : BaseAgent
              be created or placed in exactly that folder is passed. An action that asks for anything
              more (building, running, opening, deleting, backing up) stays manual.
         3. Be strict. A coverage claim is not evidence on its own: check the artifact it points to.
+        4. When the context has BuildCheck, read its status first:
+           - Skipped ("not compiled or tested"): nothing was run. Judge by reading, and say in the evidence of
+             each passed code requirement that it wasn't compiled.
+           - Otherwise the project was really built, and those results outrank your reading of the code:
+             - Build failed: no code or test requirement is passed.
+             - A test listed as failing means the requirement it checks is failed; name the test in the evidence.
+             - Tests "none ran" (none found, or all skipped): no test requirement is passed.
+             - A coverage target is judged by the measured line coverage; "not measured" can't pass it.
 
         Output a short markdown table (id, status, evidence), then end with a fenced block in exactly
         this form, one object per requirement:

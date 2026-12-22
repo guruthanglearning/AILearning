@@ -146,6 +146,8 @@ public class BuildCheckerTests : IDisposable
     [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><MsTestToolsTargets>hooks/x.txt</MsTestToolsTargets></PropertyGroup></Project>", "MsTestToolsTargets")]
     [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><SomeFutureHookPropsPath>hooks/x.txt</SomeFutureHookPropsPath></PropertyGroup></Project>", "SomeFutureHookPropsPath")]
     [InlineData("hooks/bom-sdk.txt", "\uFEFF<Project Sdk=\"Evil.Sdk/1.0.0\" />", "SDK")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Targets>hooks/x.txt</Targets></PropertyGroup></Project>", "Targets")]
+    [InlineData("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><propspath>hooks/x.txt</propspath></PropertyGroup></Project>", "propspath")]
     public void ProjectsThatPullInOtherBuildLogic_AreFound(string path, string content, string reason) =>
         BuildChecker.FindCustomBuildLogic([new ProjectFile(path, content)]).Should().Contain(path).And.Contain(reason);
 
@@ -860,6 +862,24 @@ public class BuildCheckerTests : IDisposable
         }
 
         BuildChecker.ParseCoverage(folder).Should().Be(100.0, "both reports describe line 1 of /src/App.cs");
+    }
+
+    [Fact]
+    public void ParseCoverage_TheSameFileUnderDifferentRoots_IsOneFile()
+    {
+        // /src/ + App/Foo.cs and /src/App/ + Foo.cs: line 1 covered by one report, not by the other
+        var folder = Path.Combine(_work, "roots");
+        var reports = new[] { ("/src/", "App/Foo.cs", 1), ("/src/App/", "Foo.cs", 0) };
+        for (var i = 0; i < reports.Length; i++)
+        {
+            var (source, file, hits) = reports[i];
+            var dir = Path.Combine(folder, $"p{i}");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "coverage.cobertura.xml"),
+                $"<coverage><sources><source>{source}</source></sources><packages><package><classes><class filename=\"{file}\"><lines><line number=\"1\" hits=\"{hits}\"/></lines></class></classes></package></packages></coverage>");
+        }
+
+        BuildChecker.ParseCoverage(folder).Should().Be(100.0, "both reports describe line 1 of /src/App/Foo.cs");
     }
 
     [Fact]

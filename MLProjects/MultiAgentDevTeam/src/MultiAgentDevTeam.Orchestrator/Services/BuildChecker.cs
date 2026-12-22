@@ -69,6 +69,12 @@ public partial class BuildChecker : IBuildChecker
     /// <summary>Distinct source files tracked for coverage; beyond it coverage is reported as not measured.</summary>
     public const int MaxCoverageFiles = 100_000;
 
+    /// <summary>The characters of every tracked file's full path together; beyond it coverage is reported as not measured.</summary>
+    public const int MaxCoveragePathChars = 16 * 1024 * 1024;
+
+    /// <summary>A coverage report's source root longer than this isn't a real path, and the report is left out.</summary>
+    public const int MaxSourceRootChars = 8192;
+
     private static readonly TimeSpan DockerQueryTimeout = TimeSpan.FromSeconds(60);
 
     // LF only: they run under sh in a Linux container. {source} is the configured package source
@@ -774,6 +780,10 @@ public partial class BuildChecker : IBuildChecker
             var sdk = element.Attributes().FirstOrDefault(a => !a.IsNamespaceDeclaration && a.Name.LocalName.Equals("Sdk", StringComparison.OrdinalIgnoreCase));
             if (sdk is not null && !AllowedSdks.Contains(sdk.Value.Trim()))
                 return $"uses the SDK '{sdk.Value}', custom MSBuild logic";
+            // Any property that names targets or props to import, the bare names included
+            if (element.Parent?.Name.LocalName.Equals("PropertyGroup", StringComparison.OrdinalIgnoreCase) == true
+                && HookSuffixes.Any(s => name.EndsWith(s, StringComparison.OrdinalIgnoreCase)))
+                return $"sets {name}, an import hook";
             if (!name.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)) continue;
             var include = element.Attributes().FirstOrDefault(a => a.Name.LocalName.Equals("Include", StringComparison.OrdinalIgnoreCase))?.Value;
             if (include is not null && !PlainCsproj().IsMatch(include.Trim()))
@@ -781,6 +791,8 @@ public partial class BuildChecker : IBuildChecker
         }
         return null;
     }
+
+    private static readonly string[] HookSuffixes = ["Targets", "Props", "TargetsPath", "PropsPath"];
 
     /// <summary>The .NET SDKs a project may name; any other would be downloaded and run by restore.</summary>
     private static readonly HashSet<string> AllowedSdks = new(StringComparer.OrdinalIgnoreCase)
@@ -1177,21 +1189,20 @@ public partial class BuildChecker : IBuildChecker
     /// </summary>
     public static double? ParseCoverage(string folder)
     {
-        // A file is (source root, filename as the report wrote it): each root is kept once, never joined to
-        // every filename, so memory is bounded by the reports' own text plus the line and file limits
-        var roots = new Dictionary<string, int>(StringComparer.Ordinal);
-        var files = new Dictionary<(int Root, string File), Dictionary<int, bool>>();
+        // A file is its full path, root and filename joined, so /src/ + App/Foo.cs and /src/App/ + Foo.cs are one
+        // file. Memory stays bounded: roots are capped in length, and the stored paths together in characters
+        var files = new Dictionary<string, Dictionary<int, bool>>(StringComparer.Ordinal);
         var tracked = 0;
+        long pathChars = 0;
         // Coverage only adds detail, so a report that couldn't be read is left out rather than failing the run
         foreach (var doc in LoadReports(folder, "coverage.cobertura.xml").OfType<XDocument>())
         {
             var source = (doc.Descendants("source").FirstOrDefault()?.Value.Trim() ?? string.Empty).TrimEnd('/', '\\');
-            if (!roots.TryGetValue(source, out var root)) roots[source] = root = roots.Count;
-            // Built once per report, not per class: a long root repeated for every filename would multiply allocations
-            var prefix = source.Length > 0 ? source.Replace('\\', '/') + "/" : null;
+            if (source.Length > MaxSourceRootChars) continue;
+            var prefix = source.Length > 0 ? source.Replace('\\', '/') + "/" : string.Empty;
             foreach (var cls in doc.Descendants("class"))
             {
-                var key = CoverageKey(prefix, root, (string?)cls.Attribute("filename") ?? string.Empty);
+                var key = CoverageKey(prefix, (string?)cls.Attribute("filename") ?? string.Empty);
                 files.TryGetValue(key, out var lines);
                 foreach (var line in cls.Elements("lines").Elements("line"))
                 {
@@ -1207,7 +1218,7 @@ public partial class BuildChecker : IBuildChecker
                     if (lines is null)
                     {
                         // Only a file with a measured line is kept
-                        if (files.Count >= MaxCoverageFiles) return null;
+                        if (files.Count >= MaxCoverageFiles || (pathChars += key.Length) > MaxCoveragePathChars) return null;
                         files[key] = lines = new Dictionary<int, bool>();
                     }
                     lines[number] = hit;
@@ -1218,17 +1229,14 @@ public partial class BuildChecker : IBuildChecker
     }
 
     /// <summary>
-    /// Which file a class's lines belong to. A relative filename is relative to its report's source root; an
-    /// absolute one under that root is made relative, so <c>/src/App.cs</c> and <c>App.cs</c> under
-    /// <c>/src</c> are one file. Any other absolute filename stands on its own (root -1).
+    /// Which file a class's lines belong to, as a full path: a relative filename is joined to its report's
+    /// source root (<paramref name="prefix"/>, ending in '/'), an absolute one is taken as it is. So
+    /// <c>/src/App.cs</c>, <c>App.cs</c> under <c>/src</c> and <c>src/App.cs</c> under <c>/</c> are one file.
     /// </summary>
-    private static (int Root, string File) CoverageKey(string? prefix, int root, string file)
+    private static string CoverageKey(string prefix, string file)
     {
         var normalized = file.Replace('\\', '/');
-        if (!Path.IsPathRooted(file)) return (root, normalized);
-        return prefix is not null && normalized.StartsWith(prefix, StringComparison.Ordinal)
-            ? (root, normalized[prefix.Length..])
-            : (-1, normalized);
+        return Path.IsPathRooted(file) || normalized.StartsWith('/') ? normalized : prefix + normalized;
     }
 
     /// <summary>

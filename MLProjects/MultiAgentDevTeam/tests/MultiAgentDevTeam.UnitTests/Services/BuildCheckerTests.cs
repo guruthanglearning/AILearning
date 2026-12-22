@@ -1147,6 +1147,22 @@ public class BuildCheckerTests : IDisposable
         BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
     }
 
+    [Theory]
+    // Not a TestRun
+    [InlineData("<Other xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\"/></ResultSummary></Other>")]
+    // A second, failing summary nested deeper
+    [InlineData("<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results><X><ResultSummary outcome=\"Failed\"/></X></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\"/></ResultSummary></TestRun>")]
+    // A Passed result its counters count as a warning
+    [InlineData("<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results><UnitTestResult testName=\"A\" outcome=\"Passed\"/></Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"0\" warning=\"1\"/></ResultSummary></TestRun>")]
+    public void ParseTestResults_AReportShapedUnlikeTheLoggers_IsInconsistent(string trx)
+    {
+        var folder = Path.Combine(_work, "shape" + (trx.GetHashCode() & 0xffff));
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"), trx);
+
+        BuildChecker.ParseTestResults(folder).Consistent.Should().BeFalse();
+    }
+
     [Fact]
     public void ParseTestResults_EveryKnownOutcomeIsAccepted()
     {

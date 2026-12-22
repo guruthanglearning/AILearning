@@ -1135,7 +1135,10 @@ public partial class BuildChecker : IBuildChecker
             // As the logger writes it: one ResultSummary under the root, with an outcome and the report's only
             // Counters. Anything else (no counters, a second set, a total, executed or outcome count that isn't
             // a number) can't say what ran
-            var summary = doc.Root?.Elements(Trx + "ResultSummary").ToList() is [var only] ? only : null;
+            // A TestRun root, and its one ResultSummary the only one anywhere in the document
+            var summary = doc.Root?.Name == Trx + "TestRun"
+                          && doc.Descendants(Trx + "ResultSummary").ToList() is [var only] && only.Parent == doc.Root
+                ? only : null;
             var counters = summary is not null && doc.Descendants(Trx + "Counters").ToList() is [var single] && single.Parent == summary
                 ? single : null;
             var summaryOutcome = (string?)summary?.Attribute("outcome");
@@ -1165,6 +1168,10 @@ public partial class BuildChecker : IBuildChecker
             var outcomes = doc.Descendants(Trx + "UnitTestResult").Select(r => (string?)r.Attribute("outcome") ?? string.Empty).ToList();
             // Every result the logger writes has one of the TRX outcomes: one with none, or another, says nothing
             if (outcomes.Any(o => !KnownOutcomes.Contains(o, StringComparer.OrdinalIgnoreCase))) consistent = false;
+            // Each executed outcome listed no more often than its own counter counts it (skips are checked below)
+            if (counters is not null
+                && PassedOutcomes.Concat(FailedOutcomes).Any(o => outcomes.Count(x => x.Equals(o, StringComparison.OrdinalIgnoreCase)) > Count(counters, o)))
+                consistent = false;
             if (outcomes.Count(o => PassedOutcomes.Contains(o, StringComparer.OrdinalIgnoreCase)) > reportPassed
                 || outcomes.Count(o => o.Equals("NotExecuted", StringComparison.OrdinalIgnoreCase)) > reportSkipped)
                 consistent = false;

@@ -1104,20 +1104,36 @@ public class BuildCheckerTests : IDisposable
         }
     }
 
-    [Fact]
-    public void ParseTestResults_AReportWithTooManyNodes_IsInconsistent()
+    [Theory]
+    [InlineData(1_000, true)]
+    [InlineData(BuildChecker.MaxReportNodes, false)]
+    public void ParseTestResults_AReportWithTooManyNodes_IsNotLoaded(int padding, bool consistent)
     {
+        // An otherwise valid report: only the node count differs between the two cases
         var folder = Path.Combine(_work, "nodes");
-        WriteTrx(folder, 1, 1, 0, [], file: "ok.trx");
-        var flood = new System.Text.StringBuilder("<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>");
-        for (var i = 0; i <= BuildChecker.MaxReportNodes; i++) flood.Append("<a/>");
-        flood.Append("</Results></TestRun>");
-        File.WriteAllText(Path.Combine(folder, "flood.trx"), flood.ToString());
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "r.trx"),
+            "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>" + string.Concat(Enumerable.Repeat("<a/>", padding))
+            + "</Results><ResultSummary outcome=\"Completed\"><Counters total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary></TestRun>");
 
         var counts = BuildChecker.ParseTestResults(folder);
 
-        counts.Total.Should().Be(1);
-        counts.Consistent.Should().BeFalse("a report too big to load may hide a failure");
+        counts.Consistent.Should().Be(consistent);
+        counts.Total.Should().Be(consistent ? 1 : 0, "a report over the node limit is never loaded");
+    }
+
+    [Theory]
+    [InlineData(1_000, false)]
+    [InlineData(BuildChecker.MaxReportNodes, true)]
+    public void NuGetImportProblem_TooManyNodes_IsRefusedBeforeLoading(int padding, bool refused)
+    {
+        // Empty groups are allowed, so only the node count differs between the two cases
+        var props = RealProps.Replace("</Project>", string.Concat(Enumerable.Repeat("<PropertyGroup/>", padding)) + "</Project>");
+
+        var problem = BuildChecker.NuGetImportProblem(props, definesPackageRoot: true);
+
+        if (refused) problem.Should().Be("too many XML nodes");
+        else problem.Should().BeNull();
     }
 
     [Fact]

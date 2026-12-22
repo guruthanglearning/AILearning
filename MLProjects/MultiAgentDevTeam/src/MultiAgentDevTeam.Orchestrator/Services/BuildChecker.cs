@@ -353,9 +353,14 @@ public partial class BuildChecker : IBuildChecker
     public static string? NuGetImportProblem(string xml, bool definesPackageRoot = false)
     {
         XDocument doc;
+        var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null };
         try
         {
-            doc = XDocument.Load(XmlReader.Create(new StringReader(xml), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null }));
+            // Counted while streaming first: millions of tiny elements within the size limit stay unloaded
+            using (var counter = XmlReader.Create(new StringReader(xml), settings))
+                if (!WithinNodeLimit(counter)) return "too many XML nodes";
+            using var reader = XmlReader.Create(new StringReader(xml), settings);
+            doc = XDocument.Load(reader);
         }
         catch (XmlException)
         {
@@ -1186,7 +1191,10 @@ public partial class BuildChecker : IBuildChecker
             {
                 // Too many nodes to load is a report that couldn't be read
                 doc = null;
-                if (WithinNodeLimit(file, settings))
+                bool withinLimit;
+                using (var counter = XmlReader.Create(file, settings))
+                    withinLimit = WithinNodeLimit(counter);
+                if (withinLimit)
                 {
                     using var reader = XmlReader.Create(file, settings);
                     doc = XDocument.Load(reader);
@@ -1200,10 +1208,9 @@ public partial class BuildChecker : IBuildChecker
         }
     }
 
-    /// <summary>Streams through a report counting its nodes, in constant memory, up to <see cref="MaxReportNodes"/>.</summary>
-    private static bool WithinNodeLimit(string file, XmlReaderSettings settings)
+    /// <summary>Streams through XML counting its nodes, in constant memory, up to <see cref="MaxReportNodes"/>.</summary>
+    private static bool WithinNodeLimit(XmlReader reader)
     {
-        using var reader = XmlReader.Create(file, settings);
         long nodes = 0;
         while (reader.Read())
             if ((nodes += 1 + reader.AttributeCount) > MaxReportNodes) return false;

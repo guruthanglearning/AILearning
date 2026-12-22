@@ -86,11 +86,18 @@ public partial class BuildChecker : IBuildChecker
         "if [ $rc -ne 0 ]; then exit 3; fi\n" +
         "exit 0\n";
 
-    private const string TestScript =
+    // Build and test are separate containers: the build's verdict is its own container's exit code, which code
+    // run later by the tests can't change (a marker file in out/ could be written by the build's own code)
+    private const string BuildScript =
         "cd /src\n" +
         "dotnet build /check/" + SolutionName + " --no-restore -nologo > /out/build.log 2>&1\n" +
-        "if [ $? -ne 0 ]; then chmod -R a+rwX /src /out 2>/dev/null; exit 3; fi\n" +
-        "touch /out/build.ok\n" +
+        "rc=$?\n" +
+        "chmod -R a+rwX /src /out 2>/dev/null\n" +
+        "if [ $rc -ne 0 ]; then exit 3; fi\n" +
+        "exit 0\n";
+
+    private const string TestScript =
+        "cd /src\n" +
         "dotnet test /check/" + SolutionName + " --no-build -nologo --logger trx --results-directory /out/tests " +
         "--collect:\"XPlat Code Coverage\" > /out/test.log 2>&1\n" +
         "rc=$?\n" +
@@ -177,6 +184,7 @@ public partial class BuildChecker : IBuildChecker
             await ProjectWriter.WriteFilesAsync(restoreSrc, files, ct);
             await WriteLfAsync(Path.Combine(check, SolutionName), GeneratedSolution(projects), ct);
             await WriteLfAsync(Path.Combine(check, "restore.sh"), RestoreScript.Replace("{source}", _options.PackageSource), ct);
+            await WriteLfAsync(Path.Combine(check, "build.sh"), BuildScript, ct);
             await WriteLfAsync(Path.Combine(check, "test.sh"), TestScript, ct);
             OpenToContainer(root, [restoreSrc, restoreOut, src, outDir], [check]);
 
@@ -188,8 +196,13 @@ public partial class BuildChecker : IBuildChecker
                 if (untrusted is not null)
                     return BuildCheckResult.Skipped($"{untrusted}, so the project wasn't built") with { Target = SolutionName, Duration = stopwatch.Elapsed };
                 OpenToContainer(root, [src], []);
-                var test = await RunContainerAsync(daemon, packages, sessionId, attempt, "test", ct);
-                result = ReadBuildAndTests(outDir, test, expectTests);
+                var build = await RunContainerAsync(daemon, packages, sessionId, attempt, "build", ct);
+                result = ReadBuild(outDir, build);
+                if (result is null)
+                {
+                    var test = await RunContainerAsync(daemon, packages, sessionId, attempt, "test", ct);
+                    result = ReadTests(outDir, test, expectTests);
+                }
             }
 
             return result with { Target = SolutionName, Duration = stopwatch.Elapsed };
@@ -898,7 +911,7 @@ public partial class BuildChecker : IBuildChecker
             "-e", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "-e", "DOTNET_NOLOGO=1", "-e", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1"
         };
         if (!restore) args.AddRange(["--network", "none"]);
-        args.AddRange([_options.Image, "sh", restore ? "/check/restore.sh" : "/check/test.sh"]);
+        args.AddRange([_options.Image, "sh", $"/check/{phase}.sh"]);
         return args;
     }
 
@@ -980,25 +993,28 @@ public partial class BuildChecker : IBuildChecker
         };
     }
 
-    private BuildCheckResult ReadBuildAndTests(string outDir, ProcessResult container, bool expectTests)
+    /// <summary>Null when the build container said the build succeeded, and the tests should run.</summary>
+    private BuildCheckResult? ReadBuild(string outDir, ProcessResult container)
     {
-        // Set by the read-only script only after the build succeeded; generated code can remove it, which only
-        // turns a test failure into a build failure, never a failure into a pass
-        var built = File.Exists(Path.Combine(outDir, "build.ok"));
-        if (container.TimedOut || container.ExitCode is not (0 or ExitBuildFailed or ExitTestsFailed))
-            return ContainerProblem(container, built ? "the test run" : "the build", testsStarted: built);
+        if (container.Succeeded) return null;
+        if (container.TimedOut || container.ExitCode is not ExitBuildFailed)
+            return ContainerProblem(container, "the build", testsStarted: false);
 
-        if (container.ExitCode == ExitBuildFailed)
+        var log = ReadLogTail(Path.Combine(outDir, "build.log"));
+        var errors = ParseErrors(log);
+        return new BuildCheckResult
         {
-            var log = ReadLogTail(Path.Combine(outDir, "build.log"));
-            var errors = ParseErrors(log);
-            return new BuildCheckResult
-            {
-                Status = BuildCheckStatus.BuildFailed,
-                Errors = errors,
-                Reason = errors.Count > 0 ? null : $"dotnet build failed: {LastLines(log)}"
-            };
-        }
+            Status = BuildCheckStatus.BuildFailed,
+            Errors = errors,
+            Reason = errors.Count > 0 ? null : $"dotnet build failed: {LastLines(log)}"
+        };
+    }
+
+    private BuildCheckResult ReadTests(string outDir, ProcessResult container, bool expectTests)
+    {
+        // The build already passed in its own container, so anything that goes wrong here is the test run's
+        if (container.TimedOut || container.ExitCode is not (0 or ExitTestsFailed))
+            return ContainerProblem(container, "the test run", testsStarted: true);
 
         var tests = ParseTestResults(Path.Combine(outDir, "tests"));
         var coverage = ParseCoverage(Path.Combine(outDir, "tests"));

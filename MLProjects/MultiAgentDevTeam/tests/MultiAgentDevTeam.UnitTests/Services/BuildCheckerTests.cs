@@ -336,7 +336,7 @@ public class BuildCheckerTests : IDisposable
     public async Task CompileErrors_AreParsedAndDeduplicated()
     {
         const string error = "/src/src/App/Program.cs(3,5): error CS0103: The name 'x' does not exist in the current context [/src/src/App/App.csproj]";
-        _runner.Container = Container.Restored((outDir) =>
+        _runner.Container = Container.BuildEnds((outDir) =>
         {
             File.WriteAllText(Path.Combine(outDir, "build.log"), $"{error}\n  Build FAILED.\n{error}\n    1 Error(s)\n");
             return new ProcessResult(BuildChecker.ExitBuildFailed, "");
@@ -347,13 +347,13 @@ public class BuildCheckerTests : IDisposable
         result.Status.Should().Be(BuildCheckStatus.BuildFailed);
         result.Errors.Should().Equal("src/App/Program.cs(3,5): error CS0103: The name 'x' does not exist in the current context");
         result.Reason.Should().BeNull();
-        _runner.Phases.Should().Equal("restore", "test");
+        _runner.Phases.Should().Equal("restore", "build");
     }
 
     [Fact]
     public async Task BuildFailureWithoutErrorLines_ShowsTheLogTail()
     {
-        _runner.Container = Container.Restored(outDir =>
+        _runner.Container = Container.BuildEnds(outDir =>
         {
             File.WriteAllText(Path.Combine(outDir, "build.log"), "Build FAILED.\n");
             return new ProcessResult(BuildChecker.ExitBuildFailed, "");
@@ -370,7 +370,6 @@ public class BuildCheckerTests : IDisposable
     {
         _runner.Container = Container.Restored(outDir =>
         {
-            File.WriteAllText(Path.Combine(outDir, "build.ok"), "");
             WriteTrx(Path.Combine(outDir, "tests"), total: 3, passed: 2, failed: 1,
                 failures: [("App.Tests.GreetingTests.Prints", "Assert.Equal() Failure\n  Expected: Hello\n  Actual:   Hi")]);
             return new ProcessResult(BuildChecker.ExitTestsFailed, "");
@@ -469,7 +468,6 @@ public class BuildCheckerTests : IDisposable
     {
         _runner.Container = Container.Restored(outDir =>
         {
-            File.WriteAllText(Path.Combine(outDir, "build.ok"), "");
             return new ProcessResult(-1, "", TimedOut: true);
         });
 
@@ -481,9 +479,39 @@ public class BuildCheckerTests : IDisposable
     }
 
     [Fact]
+    public async Task AMarkerTheBuildsOwnCodeLeaves_DoesntMakeABuildTimeoutATestFailure()
+    {
+        // Code run by the build writes a success marker, then the build hangs
+        _runner.Container = Container.BuildEnds(outDir =>
+        {
+            File.WriteAllText(Path.Combine(outDir, "build.ok"), "");
+            return new ProcessResult(-1, "", TimedOut: true);
+        });
+
+        var result = await Check(Checker());
+
+        result.Status.Should().Be(BuildCheckStatus.BuildFailed);
+        result.Reason.Should().Contain("the build didn't finish");
+        _runner.Phases.Should().Equal("restore", "build");
+    }
+
+    [Fact]
+    public async Task ATestRunEndingWithTheBuildFailureCode_IsStillATestFailure()
+    {
+        // Only the build container's exit code says the build failed: the same code from the test run doesn't
+        _runner.Container = Container.Restored(_ => new ProcessResult(BuildChecker.ExitBuildFailed, "odd"));
+
+        var result = await Check(Checker());
+
+        result.Status.Should().Be(BuildCheckStatus.TestsFailed);
+        result.Reason.Should().Contain("the test run ended unexpectedly");
+        _runner.Phases.Should().Equal("restore", "build", "test");
+    }
+
+    [Fact]
     public async Task BuildThatTimesOut_IsABuildFailure()
     {
-        _runner.Container = Container.Restored(_ => new ProcessResult(-1, "", TimedOut: true));
+        _runner.Container = Container.BuildEnds(_ => new ProcessResult(-1, "", TimedOut: true));
 
         var result = await Check(Checker());
 
@@ -496,7 +524,6 @@ public class BuildCheckerTests : IDisposable
     {
         _runner.Container = Container.Restored(outDir =>
         {
-            File.WriteAllText(Path.Combine(outDir, "build.ok"), "");
             return new ProcessResult(9, "Killed by test code");
         });
 
@@ -521,7 +548,7 @@ public class BuildCheckerTests : IDisposable
     [Fact]
     public async Task ContainerKilledForMemory_IsABuildFailure()
     {
-        _runner.Container = Container.Restored(_ => new ProcessResult(137, ""));
+        _runner.Container = Container.BuildEnds(_ => new ProcessResult(137, ""));
 
         var result = await Check(Checker(o => o.Memory = "1g"));
 
@@ -603,12 +630,14 @@ public class BuildCheckerTests : IDisposable
         await Check(Checker());
 
         var runs = _runner.Calls.Where(c => c[0] == "run").ToList();
-        runs.Should().HaveCount(2);
+        runs.Should().HaveCount(3);
         var volume = runs[0].Single(a => a.StartsWith("type=volume,")).Split(',')[1]["source=".Length..];
         volume.Should().StartWith("madt-build-pkgs-");
         runs[0].Should().NotContain("--network").And.EndWith("/check/restore.sh")
             .And.Contain($"type=volume,source={volume},target=/root/.nuget/packages");
-        runs[1].Should().ContainInConsecutiveOrder("--network", "none").And.EndWith("/check/test.sh")
+        runs[1].Should().ContainInConsecutiveOrder("--network", "none").And.EndWith("/check/build.sh")
+            .And.Contain($"type=volume,source={volume},target=/root/.nuget/packages,readonly");
+        runs[2].Should().ContainInConsecutiveOrder("--network", "none").And.EndWith("/check/test.sh")
             .And.Contain($"type=volume,source={volume},target=/root/.nuget/packages,readonly");
         _runner.Calls.Should().ContainSingle(c => c[0] == "volume").Which.Should().Equal("volume", "rm", "-f", volume);
         runs.Should().AllSatisfy(r => r.Should()
@@ -1498,7 +1527,6 @@ public class BuildCheckerTests : IDisposable
             }
             tested = File.ReadAllText(Path.Combine(root, "src", "src", "App", "Program.cs"));
             File.Exists(Path.Combine(root, "src", "src", "App", "obj", "project.assets.json")).Should().BeTrue();
-            File.WriteAllText(Path.Combine(outDir, "build.ok"), "");
             WriteTrx(Path.Combine(outDir, "tests"), 1, 1, 0, []);
             return new ProcessResult(0, "");
         };
@@ -1575,14 +1603,23 @@ public class BuildCheckerTests : IDisposable
     /// <summary>Plays the container: given the phase and the work folder's out/, writes what the scripts would and returns their exit code.</summary>
     private static class Container
     {
+        /// <summary>Restore and build succeed; the test run is <paramref name="test"/>.</summary>
         public static Func<string, string, ProcessResult> Restored(Func<string, ProcessResult> test) =>
-            (phase, outDir) => phase == "restore" ? new ProcessResult(0, "") : test(outDir);
+            (phase, outDir) => phase == "test" ? test(outDir) : new ProcessResult(0, "");
+
+        /// <summary>Restore succeeds; the build container ends as <paramref name="build"/> says, and must not succeed.</summary>
+        public static Func<string, string, ProcessResult> BuildEnds(Func<string, ProcessResult> build) =>
+            (phase, outDir) => phase switch
+            {
+                "restore" => new ProcessResult(0, ""),
+                "build" => build(outDir),
+                _ => throw new InvalidOperationException("the tests ran after a failed build")
+            };
 
         public static Func<string, string, ProcessResult> Passing(int total = 1, (string, int, int)[]? coverage = null, Action<string>? inspect = null) =>
             Restored(outDir =>
             {
                 inspect?.Invoke(Path.GetDirectoryName(outDir)!);
-                File.WriteAllText(Path.Combine(outDir, "build.ok"), "");
                 WriteTrx(Path.Combine(outDir, "tests"), total, total, 0, []);
                 if (coverage is not null)
                     WriteCobertura(Path.Combine(outDir, "tests", "guid"), coverage);
@@ -1617,7 +1654,7 @@ public class BuildCheckerTests : IDisposable
         {
             var mount = args.First(a => a.StartsWith("type=bind,") && a.EndsWith(",target=/out"));
             var outDir = mount["type=bind,source=".Length..^",target=/out".Length];
-            var phase = args[^1].EndsWith("restore.sh") ? "restore" : "test";
+            var phase = Path.GetFileNameWithoutExtension(args[^1]);
             Phases.Add(phase);
             return Container(phase, outDir);
         }

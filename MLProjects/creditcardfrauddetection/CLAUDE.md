@@ -137,7 +137,6 @@ pytest tests/test_ui_playwright.py --browser chromium
 - Branch naming: `feature/<short-description>`, `fix/<short-description>`, `chore/<short-description>`
 - Commit style: `<type>: <short summary>` — types: `feat`, `fix`, `test`, `refactor`, `chore`, `docs`
 - Keep commits atomic — one logical change per commit
-- Never commit directly to `main`; use a feature branch and PR
 - Run tests locally before committing; CI must be green before merging
 - Do not commit `.env`, `*.pyc`, `__pycache__/`, `htmlcov/`, or model binary files
 

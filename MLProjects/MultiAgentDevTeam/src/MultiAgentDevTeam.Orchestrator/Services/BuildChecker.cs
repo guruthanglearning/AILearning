@@ -1197,9 +1197,10 @@ public partial class BuildChecker : IBuildChecker
         // Coverage only adds detail, so a report that couldn't be read is left out rather than failing the run
         foreach (var doc in LoadReports(folder, "coverage.cobertura.xml").OfType<XDocument>())
         {
-            var source = (doc.Descendants("source").FirstOrDefault()?.Value.Trim() ?? string.Empty).TrimEnd('/', '\\');
+            var source = doc.Descendants("source").FirstOrDefault()?.Value.Trim() ?? string.Empty;
             if (source.Length > MaxSourceRootChars) continue;
-            var prefix = source.Length > 0 ? source.Replace('\\', '/') + "/" : string.Empty;
+            // Ending in exactly one '/', the file system root kept: "/" stays "/", "/src//" becomes "/src/"
+            var prefix = source.Length > 0 ? source.Replace('\\', '/').TrimEnd('/') + "/" : string.Empty;
             foreach (var cls in doc.Descendants("class"))
             {
                 var key = CoverageKey(prefix, (string?)cls.Attribute("filename") ?? string.Empty);

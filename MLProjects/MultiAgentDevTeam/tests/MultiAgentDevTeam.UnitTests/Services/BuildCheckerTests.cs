@@ -869,7 +869,7 @@ public class BuildCheckerTests : IDisposable
     {
         // /src/ + App/Foo.cs and /src/App/ + Foo.cs: line 1 covered by one report, not by the other
         var folder = Path.Combine(_work, "roots");
-        var reports = new[] { ("/src/", "App/Foo.cs", 1), ("/src/App/", "Foo.cs", 0) };
+        var reports = new[] { ("/src/", "App/Foo.cs", 1), ("/src/App/", "Foo.cs", 0), ("/", "src/App/Foo.cs", 0), ("/src/App", "/src/App/Foo.cs", 0) };
         for (var i = 0; i < reports.Length; i++)
         {
             var (source, file, hits) = reports[i];
@@ -879,7 +879,7 @@ public class BuildCheckerTests : IDisposable
                 $"<coverage><sources><source>{source}</source></sources><packages><package><classes><class filename=\"{file}\"><lines><line number=\"1\" hits=\"{hits}\"/></lines></class></classes></package></packages></coverage>");
         }
 
-        BuildChecker.ParseCoverage(folder).Should().Be(100.0, "both reports describe line 1 of /src/App/Foo.cs");
+        BuildChecker.ParseCoverage(folder).Should().Be(100.0, "every report describes line 1 of /src/App/Foo.cs");
     }
 
     [Fact]

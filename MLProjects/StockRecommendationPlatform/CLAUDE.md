@@ -71,7 +71,7 @@ Frontend: `localhost:30300`. Backend docs: `localhost:30810/docs`.
 
 ## Pull Request & Code Review Workflow
 
-Follows the workspace-wide policy in the root `D:\Study\AILearning\CLAUDE.md` (Pull Request & Code Review Workflow section): every change — code or documentation (`*.md`) — goes to a feature branch, opens a PR, gets reviewed by the Codex CLI (`codex exec`, non-interactive), has every finding addressed with a reply on its comment thread, gets re-reviewed, and only then merges. Do not push directly to `main`. See PRs #1–#5 on this repo for the established pattern (model additions, cost-comparison feature, saved-report lookups, the Interview_Explanation.md doc).
+Follows the workspace-wide policy in the root `D:\Study\AILearning\CLAUDE.md` (Pull Request & Code Review Workflow section), which holds all the code review rules; they are not repeated here. See PRs #1–#5 on this repo for the established pattern (model additions, cost-comparison feature, saved-report lookups, the Interview_Explanation.md doc).
 
 ## CI/CD Policy
 

@@ -31,7 +31,7 @@ Claude Code is granted **full autonomous permission** to work on this project â€
 
 ## Pull Request & Code Review Workflow
 
-Follows the workspace-wide policy in the root `D:\Study\AILearning\CLAUDE.md` (Pull Request & Code Review Workflow section): once `git push` is authorized (per the rule above), push to a feature branch and open a PR rather than pushing directly to `main`. Get the PR reviewed by the Codex CLI (`codex exec`, non-interactive), address every finding with a reply on its comment thread, get re-reviewed, and only then merge â€” for code changes and documentation (`*.md`, e.g. `Interview_Explanation.md`) alike. Skip this only when the user explicitly says to push a specific change straight to `main`.
+Follows the workspace-wide policy in the root `D:\Study\AILearning\CLAUDE.md` (Pull Request & Code Review Workflow section), which holds all the code review rules; they are not repeated here. It starts once `git push` is authorized (per the rule above).
 
 ---
 

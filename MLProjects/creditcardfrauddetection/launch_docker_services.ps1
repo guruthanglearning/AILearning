@@ -11,6 +11,7 @@ Write-Host "=========================================================" -Foregrou
 Write-Host ""
 
 $ProjectRoot = "D:\Study\AILearning\MLProjects\creditcardfrauddetection"
+. (Join-Path $ProjectRoot "scripts\powershell\Assert-Healthy.ps1")
 
 # STEP 1: Force DOCKER Configuration
 Write-Host "[STEP 1] Setting up DOCKER configuration..." -ForegroundColor Yellow
@@ -98,7 +99,16 @@ Write-Host ""
 # STEP 6: Wait for services
 Write-Host "[STEP 6] Waiting for services to start..." -ForegroundColor Yellow
 Write-Host "  This may take 30-60 seconds..." -ForegroundColor Gray
-Start-Sleep -Seconds 15
+try {
+    Assert-Healthy -Checks @(
+        @{ Name = "API"; Url = "http://localhost:8000/health";         Contains = '"status":"healthy"' },
+        @{ Name = "UI";  Url = "http://localhost:8501/_stcore/health"; Contains = "ok" }
+    )
+} catch {
+    Write-Host "  [ERROR] $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "   Check logs: docker-compose logs -f" -ForegroundColor Gray
+    exit 1
+}
 
 # Check container status
 Write-Host ""

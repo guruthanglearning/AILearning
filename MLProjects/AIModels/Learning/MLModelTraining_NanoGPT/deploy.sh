@@ -210,23 +210,61 @@ resolve_ports() {
     return 0
 }
 
-# One endpoint must answer HTTP 200 with the expected body within ~1 minute.
-# A bare 200 isn't enough (another app on the port can answer any path), so each check
-# has a rule: exact (trimmed body equals), contains (body includes) or json_ok (a JSON
-# object whose top-level "database" is "ok", for Grafana's /api/health).
-check_endpoint() {
-    local name=$1 url=$2 rule=$3 expected=$4 body="" attempt
-    for attempt in $(seq 1 12); do
-        if body=$(curl -fsS --max-time 5 "$url" 2>&1); then
-            case "$rule" in
-                exact)    [ "$(printf '%s' "$body" | tr -d '[:space:]')" = "$expected" ] && { log_success "$name is healthy ($url)"; return 0; } ;;
-                contains) case "$body" in *"$expected"*) log_success "$name is healthy ($url)"; return 0 ;; esac ;;
-                json_ok)  printf '%s' "$body" | grep -qE '^[[:space:]]*\{' && printf '%s' "$body" | grep -qE '"database"[[:space:]]*:[[:space:]]*"ok"' && { log_success "$name is healthy ($url)"; return 0; } ;;
-            esac
+# True if $1 is one JSON object whose top-level "database" field is the string "ok"
+# (Grafana's /api/health). Uses a real JSON parser: the first of python3, python or jq
+# that actually runs (a name alone isn't enough: on Windows "python3" can be a stub).
+json_database_ok() {
+    local py
+    for py in python3 python; do
+        if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import json' >/dev/null 2>&1; then
+            printf '%s' "$1" | "$py" -c 'import json,sys
+try: d = json.load(sys.stdin)
+except ValueError: sys.exit(1)
+sys.exit(0 if isinstance(d, dict) and d.get("database") == "ok" else 1)'
+            return
         fi
-        [ "$attempt" -lt 12 ] && sleep 5
     done
-    log_error "$name failed its health check ($url): last response: ${body:0:120}"
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$1" | jq -e -s 'length == 1 and (.[0] | type == "object" and .database == "ok")' >/dev/null 2>&1
+        return
+    fi
+    log_error "Grafana check needs python3, python or jq to parse JSON; install one of them"
+    return 1
+}
+
+# One endpoint must answer exactly HTTP 200 (redirects not followed) with the expected
+# body: 12 attempts, 5 s timeout each, 5 s apart (about 1 minute; up to 2 if requests
+# time out). A bare 200 isn't enough, since another app on the port can answer any
+# path, so each check has a rule: exact (body equals, ignoring leading and trailing
+# whitespace) or json_ok (Grafana's database status).
+check_endpoint() {
+    local name=$1 url=$2 rule=$3 expected=$4 attempt code body last="no response"
+    local tmp err
+    tmp=$(mktemp); err=$(mktemp)
+    for attempt in $(seq 1 12); do
+        if code=$(curl -sS --max-time 5 -o "$tmp" -w '%{http_code}' "$url" 2>"$err"); then
+            body=$(cat "$tmp")
+            body="${body#"${body%%[![:space:]]*}"}"
+            body="${body%"${body##*[![:space:]]}"}"
+            if [ "$code" != "200" ]; then
+                last="HTTP $code"
+            elif [ "$rule" = "exact" ] && [ "$body" != "$expected" ]; then
+                last="body isn't '$expected'"
+            elif [ "$rule" = "json_ok" ] && ! json_database_ok "$body"; then
+                last="not a JSON object with \"database\": \"ok\""
+            else
+                rm -f "$tmp" "$err"
+                log_success "$name is healthy ($url)"
+                return 0
+            fi
+        else
+            last=$(head -c 200 "$err")
+        fi
+        if [ "$attempt" -lt 12 ]; then sleep 5; fi
+    done
+    rm -f "$tmp" "$err"
+    log_error "$name failed its health check ($url)"
+    printf '    last result: %s\n' "$last" >&2
     return 1
 }
 
@@ -238,7 +276,7 @@ verify_deployment() {
     check_endpoint "NanoGPT Dashboard"    "http://localhost:5169/health"                exact    "Healthy" || failed=1
     check_endpoint "TorchSharp Inspector" "http://localhost:8082/api/health"            exact    "Healthy" || failed=1
     check_endpoint "Grafana"              "http://localhost:$GRAFANA_PORT/api/health"   json_ok  ""        || failed=1
-    check_endpoint "Prometheus"           "http://localhost:$PROMETHEUS_PORT/-/ready"   contains "Ready"   || failed=1
+    check_endpoint "Prometheus"           "http://localhost:$PROMETHEUS_PORT/-/ready"   exact    "Prometheus Server is Ready." || failed=1
     if [ "$failed" -ne 0 ]; then
         log_error "Deployment is not healthy. Check 'docker compose ps' and 'docker compose logs'."
         exit 1

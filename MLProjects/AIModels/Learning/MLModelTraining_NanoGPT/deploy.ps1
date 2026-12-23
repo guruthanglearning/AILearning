@@ -239,7 +239,7 @@ function Resolve-Ports {
 
 # One endpoint must answer HTTP 200 with the expected body within the retry window.
 # A bare 200 isn't enough (another app on the port can answer any path), so each check
-# has one content rule: Exact (trimmed body equals), Contains (body includes), or
+# has one content rule: Exact (trimmed body equals) or
 # JsonField + JsonValue (the body is a JSON object whose top-level field equals).
 function Test-Endpoint {
     param([hashtable]$Check, [int]$Attempts = 12, [int]$DelaySeconds = 5)
@@ -255,8 +255,6 @@ function Test-Endpoint {
                 $last = "HTTP $($Response.StatusCode)"
             } elseif ($Check.ContainsKey("Exact") -and $Body.Trim() -cne $Check.Exact) {
                 $last = "body isn't '$($Check.Exact)'"
-            } elseif ($Check.ContainsKey("Contains") -and -not $Body.Contains($Check.Contains)) {
-                $last = "body doesn't contain '$($Check.Contains)'"
             } elseif ($Check.ContainsKey("JsonField") -and -not (Test-JsonField $Body $Check.JsonField $Check.JsonValue)) {
                 $last = "JSON field '$($Check.JsonField)' isn't '$($Check.JsonValue)'"
             } else {
@@ -286,7 +284,7 @@ function Test-Deployment {
         @{ Name = "NanoGPT Dashboard";    Url = "http://localhost:5169/health";              Exact = "Healthy" },
         @{ Name = "TorchSharp Inspector"; Url = "http://localhost:8082/api/health";          Exact = "Healthy" },
         @{ Name = "Grafana";              Url = "http://localhost:$GrafanaPort/api/health";  JsonField = "database"; JsonValue = "ok" },
-        @{ Name = "Prometheus";           Url = "http://localhost:$PrometheusPort/-/ready";  Contains = "Ready" }
+        @{ Name = "Prometheus";           Url = "http://localhost:$PrometheusPort/-/ready";  Exact = "Prometheus Server is Ready." }
     )
 
     $Failed = @()

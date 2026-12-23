@@ -145,7 +145,10 @@ Describe "Assert-Healthy over HTTP" {
             $before = Get-Served $Path $Status
             $r = Invoke-Checks @(@{ Name = "stub"; Url = "$Base$Path" } + $Rule)
             $r.Error | Should -BeLike "Health check failed for: stub*"
-            $r.Output | Should -Match ("FAIL stub .*" + [regex]::Escape($Reason))
+            # An HTTP status is matched in the error's own format, "(500)" on Windows PowerShell
+            # and "500 (" on PowerShell 7, so digits in the port can't satisfy it
+            $pattern = if ($Reason -match '^\d+$') { "\($Reason\)|\b$Reason \(" } else { [regex]::Escape($Reason) }
+            $r.Output | Should -Match ("FAIL stub .*(" + $pattern + ")")
             Get-Served $Path $Status | Should -Be ($before + 1)
         }
 
@@ -155,7 +158,7 @@ Describe "Assert-Healthy over HTTP" {
             $r = Invoke-Checks @(@{ Name = "stub"; Url = "$Base/redirect"; JsonStatus = "healthy" })
             $r.Error | Should -BeLike "Health check failed for: stub*"
             # Windows PowerShell reports a blocked redirect with a generic message; PowerShell 7 names the 302
-            $r.Output | Should -Match "FAIL stub .*(302|Operation is not valid due to the current state of the object)"
+            $r.Output | Should -Match "FAIL stub .*(\b302 \(|Operation is not valid due to the current state of the object)"
             Get-Served "/redirect" 302 | Should -Be ($redirects + 1)
             Get-Hits "/redirect-target" | Should -Be $targets
         }

@@ -6,9 +6,11 @@
 #   .\k8s\deploy.ps1 -ApplyManifests    # also `kubectl apply -k k8s\` (when k8s\ changed)
 #   .\k8s\deploy.ps1 -Clusters docker-desktop
 #
-# Exits 1 if the build, an image load, a manifest apply, a rollout, or any health check
-# fails, so a zero exit means both clusters are serving the new images. First-time setup
-# (namespace, secret) is in the README's Kubernetes section; this script expects it done.
+# Exits 1 if a required tool is missing, or the build, an image load, a manifest apply,
+# a rollout, the image check or any health check fails. A zero exit means every running
+# backend/frontend pod uses the image this run built (Docker Desktop) or loaded (kind),
+# and the health endpoints answer. First-time setup (namespace, secret, ingress-nginx on
+# Docker Desktop) is in the README's Kubernetes section; this script expects it done.
 
 param(
     [switch]$SkipBuild,
@@ -44,8 +46,10 @@ $HealthChecks = @{
 function Invoke-Native {
     param([string]$What, [scriptblock]$Command)
     # Native tools (kind, kubectl) write progress to stderr; with "Stop" Windows PowerShell
-    # can turn that into a terminating error, so judge them by exit code alone.
+    # can turn that into a terminating error, so judge them by exit code alone. The exit
+    # code is reset first, so a command that never ran can't inherit an earlier success.
     $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = -1
     & $Command
     if ($LASTEXITCODE -ne 0) { throw "$What failed (exit code $LASTEXITCODE)." }
 }
@@ -54,12 +58,18 @@ function Invoke-Native {
 function Test-JsonStatus([string]$Body, [string]$Expected) {
     if (-not $Body.TrimStart().StartsWith('{')) { return $false }
     try { $json = $Body | ConvertFrom-Json } catch { return $false }
-    if (-not @($json.PSObject.Properties.Name | Where-Object { [string]::Equals($_, "status", [StringComparison]::Ordinal) })) { return $false }
-    return ($json.status -is [string]) -and [string]::Equals($json.status, $Expected, [StringComparison]::Ordinal)
+    foreach ($p in @($json.PSObject.Properties)) {
+        if ([string]::Equals($p.Name, "status", [StringComparison]::Ordinal)) {
+            return ($p.Value -is [string]) -and [string]::Equals($p.Value, $Expected, [StringComparison]::Ordinal)
+        }
+    }
+    return $false
 }
 
 # One check must answer exactly HTTP 200 (redirects not followed) with the expected
-# content within about a minute (12 attempts, 5 s apart). Returns $null or the problem.
+# content: 12 attempts, 5 s apart, 5 s timeout each (about a minute; up to 2 minutes if
+# requests time out). The title check is a literal smoke check for the Next.js page's
+# <title> element as rendered today. Returns $null or the problem.
 function Test-Endpoint([hashtable]$Check) {
     $headers = @{}
     if ($Check.ContainsKey("HostHeader")) { $headers["Host"] = $Check.HostHeader }
@@ -87,14 +97,49 @@ function Test-Endpoint([hashtable]$Check) {
     return $last
 }
 
-Set-Location $ProjectRoot
+# The image each running (not terminating) pod of a deployment uses must be the one this
+# run produced. A pod's imageID ends in a full sha256 hash: on Docker Desktop the local
+# image ID; on kind the node's image ID for the tag (which `kind load` just set) or, when
+# the node recorded one, its repo digest. Matching a whole 64-hex hash can't hit another image.
+function Assert-ImageFresh([string]$Context, [string]$Deploy, [string]$Image) {
+    if ($Context -eq "kind-stockresearch") {
+        $raw = docker exec "$KindCluster-control-plane" crictl inspecti -o json "docker.io/library/$Image"
+        if ($LASTEXITCODE -ne 0) { throw "Can't inspect $Image on the kind node." }
+        $status = ($raw | Out-String | ConvertFrom-Json).status
+        $expected = @([string]$status.id) + @(@($status.repoDigests) | Where-Object { $_ } | ForEach-Object { ($_ -split "@")[-1] })
+    } else {
+        $id = (docker image inspect $Image --format "{{.Id}}")
+        if ($LASTEXITCODE -ne 0) { throw "Can't inspect local image $Image." }
+        $expected = @(([string]$id).Trim())
+    }
+    $expected = @($expected | Where-Object { $_ -cmatch '^sha256:[0-9a-f]{64}$' })
+    if (-not $expected) { throw "No image hash found for $Image on $Context." }
+    $pods = (kubectl --context $Context -n $Namespace get pods -l "app=$Deploy" -o json | Out-String | ConvertFrom-Json).items |
+        Where-Object { -not $_.metadata.PSObject.Properties['deletionTimestamp'] -and $_.status.phase -eq "Running" }
+    if (-not $pods) { throw "No running $Deploy pods on $Context." }
+    foreach ($pod in @($pods)) {
+        foreach ($cs in @($pod.status.containerStatuses)) {
+            $imageId = [string]$cs.imageID
+            if (-not @($expected | Where-Object { $imageId.EndsWith($_, [StringComparison]::Ordinal) })) {
+                throw "$Context pod $($pod.metadata.name) runs $imageId, not the new $Image ($($expected -join ' or '))."
+            }
+        }
+    }
+}
 
-# 0. Every requested context must exist, with the namespace and secret already set up
-$known = @(& kubectl config get-contexts -o name)
+# 0. Required tools exist (a missing one must not look like a success), and every
+#    requested context exists with the namespace and secret already set up
+$tools = @("docker", "kubectl")
+if ($Clusters -contains "kind-stockresearch") { $tools += "kind" }
+foreach ($tool in $tools) { $null = Get-Command $tool -CommandType Application -ErrorAction Stop }
+
+$known = @(& { $ErrorActionPreference = 'Continue'; kubectl config get-contexts -o name 2>&1 })
+if ($LASTEXITCODE -ne 0) { throw "kubectl config get-contexts failed: $($known -join ' ')" }
 foreach ($ctx in $Clusters) {
     if (-not ($known -ccontains $ctx)) { throw "kubectl context '$ctx' not found. Known: $($known -join ', ')" }
-    $null = & { $ErrorActionPreference = 'Continue'; kubectl --context $ctx -n $Namespace get secret stockresearch-secret -o name 2>$null }
-    if ($LASTEXITCODE -ne 0) {
+    $out = @(& { $ErrorActionPreference = 'Continue'; kubectl --context $ctx -n $Namespace get secret stockresearch-secret --ignore-not-found -o name 2>&1 })
+    if ($LASTEXITCODE -ne 0) { throw "Can't reach cluster '$ctx' to check its secret: $($out -join ' ')" }
+    if (-not ($out -join "").Trim()) {
         throw "Cluster '$ctx' has no '$Namespace/stockresearch-secret'. Do the one-time setup in the README's Kubernetes section first."
     }
 }
@@ -123,7 +168,19 @@ foreach ($ctx in $Clusters) {
         Invoke-Native "rollout status deploy/$deploy (on $ctx)" { kubectl --context $ctx -n $Namespace rollout status "deploy/$deploy" --timeout=300s }
     }
 
-    # 4. Health checks with content
+    # 4. Every running pod uses the new image
+    $imageFor = @{ backend = $Images[0]; frontend = $Images[1] }
+    foreach ($deploy in "backend", "frontend") {
+        try {
+            Assert-ImageFresh $ctx $deploy $imageFor[$deploy]
+            Write-Host "  OK   $deploy pods run the new image" -ForegroundColor Green
+        } catch {
+            Write-Host "  FAIL $deploy image: $($_.Exception.Message)" -ForegroundColor Red
+            $failed += "$ctx/$deploy-image"
+        }
+    }
+
+    # 5. Health checks with content
     foreach ($check in $HealthChecks[$ctx]) {
         $problem = Test-Endpoint $check
         if ($null -eq $problem) {
@@ -140,4 +197,5 @@ if ($failed.Count -gt 0) {
     exit 1
 }
 Write-Host "`nDeployed and verified on: $($Clusters -join ', ')" -ForegroundColor Green
-Write-Host "Open in Edge: http://app.stockresearch.local" -ForegroundColor Gray
+$urls = @{ "docker-desktop" = "http://app.stockresearch.local"; "kind-stockresearch" = "http://localhost:30300" }
+foreach ($ctx in $Clusters) { Write-Host "Open in Edge ($ctx): $($urls[$ctx])" -ForegroundColor Gray }

@@ -73,6 +73,13 @@ This project develops a comprehensive real-time credit card fraud detection syst
 .\scripts\run_all_tests.ps1 -SkipE2E -Verbose
 ```
 
+The deploy health-check helper (`scripts/powershell/Assert-Healthy.ps1`) has its own Pester 5 tests in `tests/powershell/`. Each case is a real request to a local stub server (`health_stub_server.py`, needs Python 3), and the cases cover the exact and JSON rules, key and value case, non-string status, root arrays, byte bodies, redirects (not followed), Host headers and refused connections. Run them under both Windows PowerShell 5.1 and PowerShell 7, since PowerShell 7 parses JSON differently. The `PowerShell script tests` GitHub Actions workflow runs both on every change to these files.
+
+```powershell
+Invoke-Pester tests/powershell             # Windows PowerShell 5.1
+pwsh -c "Invoke-Pester tests/powershell"   # PowerShell 7
+```
+
 ## Project Structure
 
 ```

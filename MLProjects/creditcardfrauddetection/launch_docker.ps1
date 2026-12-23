@@ -1,4 +1,4 @@
-# =====================================================
+﻿# =====================================================
 # DOCKER DEPLOYMENT LAUNCHER
 # Credit Card Fraud Detection System
 # =====================================================
@@ -14,9 +14,10 @@ param(
     [switch]$Help
 )
 
-$ProjectRoot = "D:\Study\AILearning\MLProjects\creditcardfrauddetection"
+$ProjectRoot = $PSScriptRoot
 $DockerEnvFile = Join-Path $ProjectRoot ".env.docker"
 $DockerComposeFile = Join-Path $ProjectRoot "docker-compose.yml"
+. (Join-Path $ProjectRoot "scripts\powershell\Assert-Healthy.ps1")
 
 function Show-Help {
     Write-Host "`n==================================================" -ForegroundColor Cyan
@@ -167,45 +168,17 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Host "✅ Containers started" -ForegroundColor Green
 
-# Wait for services to be ready
-Write-Host "`n⏳ Waiting for services to initialize..." -ForegroundColor Yellow
-Start-Sleep -Seconds 15
-
-# Check API health
-Write-Host "`n🔍 Checking API health..." -ForegroundColor Yellow
-$maxRetries = 6
-$retryCount = 0
-$apiHealthy = $false
-
-while ($retryCount -lt $maxRetries -and -not $apiHealthy) {
-    try {
-        $healthResponse = Invoke-RestMethod -Uri "http://localhost:8000/health" -Method Get -TimeoutSec 5
-        Write-Host "✅ API Health Check: HEALTHY" -ForegroundColor Green
-        Write-Host "   Status: $($healthResponse.status)" -ForegroundColor Gray
-        Write-Host "   LLM Service: $($healthResponse.llm_service_type)" -ForegroundColor Gray
-        $apiHealthy = $true
-    } catch {
-        $retryCount++
-        if ($retryCount -lt $maxRetries) {
-            Write-Host "⏳ API not ready, retrying ($retryCount/$maxRetries)..." -ForegroundColor Yellow
-            Start-Sleep -Seconds 5
-        } else {
-            Write-Host "⚠️  Could not confirm API health (may still be starting)" -ForegroundColor Yellow
-            Write-Host "   Check logs: docker-compose logs -f api" -ForegroundColor Gray
-        }
-    }
-}
-
-# Check UI
-Write-Host "`n🔍 Checking UI status..." -ForegroundColor Yellow
+# Wait for the API and UI to answer; a deployment that isn't serving fails here (exit 1)
+Write-Host "`n🔍 Checking API and UI health..." -ForegroundColor Yellow
 try {
-    $uiResponse = Invoke-WebRequest -Uri "http://localhost:8501" -Method Get -TimeoutSec 5 -UseBasicParsing
-    if ($uiResponse.StatusCode -eq 200) {
-        Write-Host "✅ UI is accessible" -ForegroundColor Green
-    }
+    Assert-Healthy -Checks @(
+        @{ Name = "API"; Url = "http://localhost:8000/health";         JsonStatus = "healthy" },
+        @{ Name = "UI";  Url = "http://localhost:8501/_stcore/health"; Exact = "ok" }
+    )
 } catch {
-    Write-Host "⚠️  UI may still be starting up" -ForegroundColor Yellow
-    Write-Host "   Check logs: docker-compose logs -f ui" -ForegroundColor Gray
+    Write-Host "❌ $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "   Check logs: docker-compose logs -f" -ForegroundColor Gray
+    exit 1
 }
 
 # Show container status

@@ -19,7 +19,7 @@ class DeploymentTester:
     def __init__(self, mode="local", verbose=False):
         self.mode = mode  # 'local' or 'docker'
         self.verbose = verbose
-        self.project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.project_root = os.path.dirname(os.path.abspath(__file__))
         self.test_results = {
             "deployment_mode": mode,
             "timestamp": datetime.now().isoformat(),
@@ -111,6 +111,54 @@ class DeploymentTester:
             self.stage_result("Build Docker Images", False, time.time() - start_time, {"error": str(e)})
             return False
     
+    @staticmethod
+    def body_matches(body: str, rule: str, expected: str) -> bool:
+        """rule "exact": the trimmed body equals expected (Streamlit's "ok").
+        rule "json_status": the body is JSON whose top-level "status" equals expected."""
+        if rule == "exact":
+            return body.strip() == expected
+        if rule == "json_status":
+            try:
+                data = json.loads(body)
+            except ValueError:
+                return False
+            return isinstance(data, dict) and data.get("status") == expected
+        raise ValueError(f"unknown rule {rule!r}")
+
+    def wait_for_healthy(self, checks: List[Tuple[str, str, str, str]], attempts: int = 20, delay: float = 3) -> bool:
+        """Poll each (name, url, rule, expected) until it returns HTTP 200 with a matching body.
+
+        A bare 200 isn't enough, since another app on the port can answer any path.
+        Each check retries for about a minute (up to about 2.5 minutes if requests
+        time out). Returns False (after logging which
+        check failed) if any never passes.
+        """
+        import requests
+        all_ok = True
+        for name, url, rule, expected in checks:
+            last_error = "no response"
+            ok = False
+            for attempt in range(1, attempts + 1):
+                try:
+                    response = requests.get(url, timeout=5, allow_redirects=False)
+                    if response.status_code != 200:
+                        last_error = f"HTTP {response.status_code}"
+                    elif not self.body_matches(response.text, rule, expected):
+                        last_error = f"HTTP 200 but the body doesn't match {rule} {expected!r} (wrong service?)"
+                    else:
+                        ok = True
+                        break
+                except requests.RequestException as e:
+                    last_error = str(e)
+                if attempt < attempts:
+                    time.sleep(delay)
+            if ok:
+                self.log(f"{name} healthy: {url}", "SUCCESS")
+            else:
+                self.log(f"{name} not healthy: {url}: {last_error}", "ERROR")
+                all_ok = False
+        return all_ok
+
     def deploy_docker(self) -> bool:
         """Deploy using Docker Compose"""
         self.log("Deploying with Docker Compose...", "STEP")
@@ -133,15 +181,15 @@ class DeploymentTester:
                 self.stage_result("Deploy Docker", False, time.time() - start_time, {"error": stderr})
                 return False
             
-            # Wait for services to be healthy
+            # Wait for services to be healthy; a deployment that isn't serving fails here
             self.log("Waiting for services to become healthy...")
-            time.sleep(15)  # Give services time to start
-            
-            # Check if containers are running
-            success, stdout, stderr = self.run_command(
-                ["docker-compose", "-f", "docker-compose.prod.yml", "ps"],
-                timeout=30
-            )
+            if not self.wait_for_healthy([
+                ("API", "http://localhost:8000/health", "json_status", "healthy"),
+                ("UI", "http://localhost:8501/_stcore/health", "exact", "ok"),
+            ]):
+                self.stage_result("Deploy Docker", False, time.time() - start_time,
+                                  {"error": "services did not become healthy"})
+                return False
             
             duration = time.time() - start_time
             self.log(f"Services deployed successfully in {duration:.2f}s", "SUCCESS")

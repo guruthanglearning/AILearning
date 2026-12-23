@@ -47,7 +47,7 @@ This project develops a comprehensive real-time credit card fraud detection syst
 .\launch_docker.ps1 -Clean
 ```
 
-**Deployments are validated.** After starting the containers, `launch_docker.ps1`, `launch_docker_services.ps1` and `python deploy_and_test.py --mode docker` check the API (`/health` must be JSON with top-level `"status": "healthy"`) and the UI (Streamlit's `/_stcore/health` must be exactly `ok`), retrying each for about a minute, and fail (exit 1, or a failed "Deploy Docker" stage) if either never answers. The PowerShell scripts share `scripts/powershell/Assert-Healthy.ps1`.
+**Deployments are validated.** After starting the containers, `launch_docker.ps1`, `launch_docker_services.ps1` and `python deploy_and_test.py --mode docker` check the API (`/health` must be JSON with top-level `"status": "healthy"`) and the UI (Streamlit's `/_stcore/health` must be exactly `ok`), retrying each for about a minute (up to about 2.5 minutes if requests time out), and fail (exit 1, or a failed "Deploy Docker" stage) if either never answers. The PowerShell scripts share `scripts/powershell/Assert-Healthy.ps1`.
 
 **Access URLs:**
 - 🌐 Dashboard: http://localhost:8501

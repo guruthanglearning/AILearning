@@ -1,13 +1,14 @@
 <#
 .SYNOPSIS
     Post-deploy health checks shared by the Docker deploy scripts (launch_docker.ps1, launch_docker_services.ps1).
-    Dot-source it, then call Assert-Healthy. Each check must return HTTP 200, and its
-    body must contain the check's Contains text, within the retry window, or the
-    function throws. A bare 200 isn't enough: another app on the port can answer 200 for any
+    Dot-source it, then call Assert-Healthy. Each check must return HTTP 200 with a body
+    that passes its content rule, within the retry window, or the function throws.
+    A bare 200 isn't enough: another app on the port can answer 200 for any
     path. Give each check one content rule:
       Exact      - the trimmed body must equal this text (e.g. Streamlit's "ok")
       JsonStatus - the body must be JSON whose top-level "status" equals this value
-    Each check retries for about a minute (Attempts x DelaySeconds, plus request time).
+    Each check makes 20 attempts 3 s apart, each with a 5 s timeout: about a minute
+    when the port refuses at once, up to about 2.5 minutes when requests time out.
 
 .EXAMPLE
     . (Join-Path $ProjectRoot "scripts\powershell\Assert-Healthy.ps1")
@@ -19,7 +20,9 @@
 
 function Test-JsonStatus([string]$Body, [string]$Expected) {
     try { $json = $Body | ConvertFrom-Json } catch { return $false }
-    return ($null -ne $json) -and ($json.PSObject.Properties.Name -contains "status") -and ([string]$json.status -ceq $Expected)
+    # Case-sensitive key, and the value must be a real string (not ["healthy"] or {"Status":...})
+    if ($null -eq $json -or -not ($json.PSObject.Properties.Name -ccontains "status")) { return $false }
+    return ($json.status -is [string]) -and ($json.status -ceq $Expected)
 }
 
 function Assert-Healthy {

@@ -98,7 +98,7 @@ Write-Host ""
 
 # STEP 6: Wait for services
 Write-Host "[STEP 6] Waiting for services to start..." -ForegroundColor Yellow
-Write-Host "  Each check retries for about a minute..." -ForegroundColor Gray
+Write-Host "  Each check retries for about a minute (longer if requests time out)..." -ForegroundColor Gray
 try {
     Assert-Healthy -Checks @(
         @{ Name = "API"; Url = "http://localhost:8000/health";         JsonStatus = "healthy" },

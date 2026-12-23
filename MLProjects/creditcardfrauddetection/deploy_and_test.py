@@ -129,7 +129,8 @@ class DeploymentTester:
         """Poll each (name, url, rule, expected) until it returns HTTP 200 with a matching body.
 
         A bare 200 isn't enough, since another app on the port can answer any path.
-        Each check retries for about a minute. Returns False (after logging which
+        Each check retries for about a minute (up to about 2.5 minutes if requests
+        time out). Returns False (after logging which
         check failed) if any never passes.
         """
         import requests

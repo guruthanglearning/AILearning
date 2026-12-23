@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 # Test Docker MCP Stock Server
 # This script validates that the Docker MCP Stock Server is working correctly
 

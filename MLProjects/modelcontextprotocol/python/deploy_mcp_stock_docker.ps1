@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 # Deploy MCP Stock Server Docker Container
 # This script builds, deploys, and manages the MCP Stock Server Docker container
 
@@ -23,27 +23,31 @@ function Write-Step { param($Message) Write-Host "🔧 $Message" -ForegroundColo
 
 # Check if Docker is running
 function Test-DockerRunning {
-    try {
-        $null = docker version 2>$null
-        return $true
-    }
-    catch {
-        return $false
-    }
+    $null = & { $ErrorActionPreference = 'Continue'; docker version 2>$null }
+    return ($LASTEXITCODE -eq 0)
+}
+
+# List container names; throws if Docker can't be queried, so "can't tell" is never
+# mistaken for "not there" (which would let stop/status report success).
+function Get-ContainerNames {
+    param([switch]$All)
+    $listArgs = @("ps", "--format", "{{.Names}}")
+    if ($All) { $listArgs += "-a" }
+    $names = & { $ErrorActionPreference = 'Continue'; docker @listArgs 2>$null }
+    if ($LASTEXITCODE -ne 0) { throw "Can't query Docker (docker ps exit code $LASTEXITCODE). Is Docker Desktop running?" }
+    return @($names)
 }
 
 # Check if container exists
 function Test-ContainerExists {
     param($ContainerName)
-    $containers = docker ps -a --format "{{.Names}}" 2>$null
-    return $containers -contains $ContainerName
+    return (Get-ContainerNames -All) -ccontains $ContainerName
 }
 
 # Check if container is running
 function Test-ContainerRunning {
     param($ContainerName)
-    $runningContainers = docker ps --format "{{.Names}}" 2>$null
-    return $runningContainers -contains $ContainerName
+    return (Get-ContainerNames) -ccontains $ContainerName
 }
 
 # Stop and remove existing container
@@ -128,7 +132,7 @@ function Deploy-WithDockerRun {
         "-e", "MCP_SERVER_SOURCE=Docker_YFinance_Server",
         "-e", "PYTHONUNBUFFERED=1",
         "-e", "LOG_LEVEL=INFO",
-        "--stdin-open",
+        "--interactive",
         "--tty",
         $ImageName
     )
@@ -145,29 +149,59 @@ function Deploy-WithDockerRun {
     }
 }
 
-# Wait for container to be ready
-function Wait-ContainerReady {
-    param($ContainerName, $TimeoutSeconds = 30)
-    
-    Write-Step "Waiting for container to be ready..."
-    
-    $timeout = $TimeoutSeconds
-    while ($timeout -gt 0) {
-        if (Test-ContainerRunning $ContainerName) {
-            # Test if the container is responding
-            $testResult = docker exec $ContainerName python -c "import sys; print('Container Ready'); sys.exit(0)" 2>$null
-            if ($LASTEXITCODE -eq 0) {
-                Write-Success "Container is ready and responding"
-                return $true
-            }
+# MCP handshake through the container, done by mcp_health_probe.py with the MCP SDK's
+# own client (staged initialize -> initialized -> tools/list; exact tool name). The
+# probe is piped in on stdin, so the image needs no extra file. It has its own 20 s
+# limit, and the job wait below caps the docker exec too, so a hung server can't
+# stall the deploy. Returns @{ Ok = bool; Detail = string }.
+function Test-McpHandshake {
+    param($ContainerName, [int]$TimeoutSeconds = 30)
+
+    $probe = Get-Content -Raw -Path (Join-Path $PROJECT_DIR "mcp_health_probe.py")
+    $job = Start-Job -ScriptBlock {
+        param($Name, $Code)
+        # The running check is inside the timed job too, so a frozen Docker can't hang the loop
+        $state = docker inspect -f "{{.State.Running}}" $Name 2>&1 | ForEach-Object { "$_" }
+        if ($LASTEXITCODE -ne 0 -or ($state -join "").Trim() -ne "true") {
+            return [pscustomobject]@{ ExitCode = 1; Output = "container not running ($(($state -join ' ').Trim()))" }
         }
-        
+        $out = $Code | docker exec -i $Name python - 2>&1 | ForEach-Object { "$_" }
+        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($out -join "`n") }
+    } -ArgumentList $ContainerName, $probe
+
+    if (-not (Wait-Job $job -Timeout $TimeoutSeconds)) {
+        Stop-Job $job; Remove-Job $job -Force
+        return @{ Ok = $false; Detail = "probe still running after $TimeoutSeconds s" }
+    }
+    $result = Receive-Job $job | Select-Object -Last 1
+    Remove-Job $job -Force
+    if ($null -eq $result) { return @{ Ok = $false; Detail = "probe returned nothing" } }
+    return @{ Ok = ($result.ExitCode -eq 0); Detail = $result.Output.Trim() }
+}
+
+# Wait for the container to run and pass the MCP handshake probe
+function Wait-ContainerReady {
+    param($ContainerName, $TimeoutSeconds = 60)
+
+    # Every Docker call in this loop runs inside Test-McpHandshake's timed job, so the
+    # wait ends at most one probe (<= 30 s) past the deadline even if Docker hangs.
+    Write-Step "Waiting for the MCP server to pass a handshake (up to $TimeoutSeconds s)..."
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $last = "container not running"
+    while ((Get-Date) -lt $deadline) {
+        $remaining = [int][Math]::Ceiling(($deadline - (Get-Date)).TotalSeconds)
+        $check = Test-McpHandshake $ContainerName -TimeoutSeconds ([Math]::Max(5, [Math]::Min(30, $remaining)))
+        $last = $check.Detail
+        if ($check.Ok) {
+            Write-Success $check.Detail
+            return $true
+        }
         Start-Sleep -Seconds 2
-        $timeout -= 2
         Write-Host "." -NoNewline
     }
-    
-    Write-Error "Container failed to become ready within $TimeoutSeconds seconds"
+
+    Write-Error "MCP server didn't pass a handshake within $TimeoutSeconds seconds. Last result: $last"
     return $false
 }
 
@@ -269,13 +303,14 @@ switch ($Action.ToLower()) {
         if (Test-ContainerExists $CONTAINER_NAME) {
             Write-Step "Starting container: $CONTAINER_NAME"
             docker start $CONTAINER_NAME
-            if ($LASTEXITCODE -eq 0) {
-                Write-Success "Container started successfully"
-                Show-ContainerStatus $CONTAINER_NAME
-            }
+            if ($LASTEXITCODE -ne 0) { Write-Error "docker start failed"; exit 1 }
+            if (-not (Wait-ContainerReady $CONTAINER_NAME)) { exit 1 }
+            Write-Success "Container started successfully"
+            Show-ContainerStatus $CONTAINER_NAME
         }
         else {
             Write-Error "Container '$CONTAINER_NAME' does not exist. Use 'deploy' action first."
+            exit 1
         }
     }
     
@@ -283,6 +318,7 @@ switch ($Action.ToLower()) {
         if (Test-ContainerRunning $CONTAINER_NAME) {
             Write-Step "Stopping container: $CONTAINER_NAME"
             docker stop $CONTAINER_NAME
+            if ($LASTEXITCODE -ne 0) { Write-Error "docker stop failed"; exit 1 }
             Write-Success "Container stopped successfully"
         }
         else {
@@ -293,11 +329,10 @@ switch ($Action.ToLower()) {
     "restart" {
         Write-Step "Restarting container: $CONTAINER_NAME"
         docker restart $CONTAINER_NAME
-        if ($LASTEXITCODE -eq 0) {
-            Write-Success "Container restarted successfully"
-            Wait-ContainerReady $CONTAINER_NAME
-            Show-ContainerStatus $CONTAINER_NAME
-        }
+        if ($LASTEXITCODE -ne 0) { Write-Error "docker restart failed"; exit 1 }
+        if (-not (Wait-ContainerReady $CONTAINER_NAME)) { exit 1 }
+        Write-Success "Container restarted successfully"
+        Show-ContainerStatus $CONTAINER_NAME
     }
     
     "rebuild" {

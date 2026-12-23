@@ -23,7 +23,7 @@ D:/Study/AILearning/shared_Environment/Scripts/python.exe test_stock_client_args
 .\run_stock_tests.ps1
 
 # Docker lifecycle (per repo-root policy: local Docker build/run needs no permission ask; only pushing images to a remote registry would)
-.\deploy_mcp_stock_docker.ps1 -Action deploy    # build + run
+.\deploy_mcp_stock_docker.ps1 -Action deploy    # build + run; exits 1 unless mcp_health_probe.py (MCP SDK client, run in the container) completes initialize + tools/list with get_stock_price
 .\deploy_mcp_stock_docker.ps1 -Action status
 .\deploy_mcp_stock_docker.ps1 -Action logs
 .\deploy_mcp_stock_docker.ps1 -Action rebuild -Force
@@ -34,7 +34,7 @@ There is no unit test suite (`pytest`/`black`/`flake8` are mentioned in `README.
 
 ## Architecture
 
-`mcp_stock_server.py` is a single-file MCP server built on the `mcp` SDK's `Server` class, communicating over stdio (`stdio_server()`), not HTTP — the server is invoked as a subprocess by an MCP client (a `docker exec -i ...` command, VS Code's MCP integration, or `docker_mcp_client.py`), not connected to over a socket.
+`mcp_stock_server.py` is a single-file MCP server built on the `mcp` SDK's 1.x low-level `Server` class (`requirements.txt` pins `mcp<2`: 2.x removed the `list_tools`/`call_tool` decorators and the server crashes at import), communicating over stdio (`stdio_server()`), not HTTP — the server is invoked as a subprocess by an MCP client (a `docker exec -i ...` command, VS Code's MCP integration, or `docker_mcp_client.py`), not connected to over a socket.
 
 - `@server.list_tools()` declares 3 tools with JSON-schema input validation: `get_stock_price`, `get_stock_info`, `get_stock_history`.
 - `@server.call_tool()` is a single dispatch function with an `if/elif` chain per tool name — new tools need a case added here *and* a corresponding entry in `handle_list_tools()`, or the tool is listed but unreachable (or callable but undiscoverable).

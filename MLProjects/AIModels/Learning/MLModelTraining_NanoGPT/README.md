@@ -440,6 +440,7 @@ MLModelTraining_NanoGPT/
 ├── build.ps1                        # clean → restore → build → test → publish [→ docker]
 ├── deploy.ps1 / deploy.sh           # prerequisites → build → test → compose up → health wait → verify (exit 1 on any failure)
 ├── test-api.ps1 / simple-test.ps1   # smoke tests against a running API
+├── tests/deploy/                    # tests for the deploy scripts' health checks (Pester + Bash, stub server) (§14.4)
 ├── requirements.txt                 # reference list of NuGet dependencies (not pip)
 ├── scripts/
 │   ├── download_data.ps1            # fetch Tiny Shakespeare, 90/10 split
@@ -529,11 +530,18 @@ The API `Dockerfile` is a multi-stage build: `sdk:8.0` restore/build → publish
 | `NanoGpt.Tests.Unit` | 12 | Character encode/decode round-trips, vocabulary construction, configuration bounds, 90/10 split arithmetic, perplexity = exp(loss). These test the logic with local helpers and don't call the `NanoGpt.Core` classes yet. |
 | `NanoGpt.Tests.Integration` | 11 | In-process API through `WebApplicationFactory<Program>`: `/health`, model status, generation (valid, `""` → 200, `null` → 400), training status, metrics, training start, the **OpenAPI schema** (`prompt` required and non-null), the data file when present, and **`config.json` ↔ `TrainingConfig`** (unmapped keys disallowed; model, dataset and key optimization values compared) |
 | `TorchSharpInspector.Tests` | 9 | `HomeController` actions, `SystemDiagnosticsService`, diagnostics model construction, basic sanity checks |
+| `tests/deploy/Deploy.HealthChecks.Tests.ps1` (Pester 5) | 47 | `deploy.ps1`'s `Test-Endpoint` and `Test-JsonField`. Covers the exact rule (trimming, case, NUL bytes), Grafana JSON (nested, root array, trailing garbage, two objects, key and value case, non-string, NUL), Prometheus readiness text, HTTP 500/404, redirects not followed, refused connections, byte bodies, and retry counts (`Start-Sleep` mocked) |
+| `tests/deploy/deploy_sh_tests.sh` (Bash) | 39 | `deploy.sh`'s `check_endpoint` and `json_database_ok`, with the same cases. Adds redirects with a `~/.curlrc` that turns on `location`, and the JSON parser fallback: python3, then python if python3 is a Microsoft Store stub, then jq, else an error saying what to install. The 2 jq cases are skipped without jq unless `REQUIRE_JQ=1` |
 
 ```powershell
 dotnet test NanoGpt.sln                                   # unit + integration
 dotnet test TorchSharpInspector.Tests                     # inspector
+Invoke-Pester tests/deploy                                # deploy.ps1 health checks (Windows PowerShell 5.1)
+pwsh -c "Invoke-Pester tests/deploy"                      # ... and PowerShell 7
+bash tests/deploy/deploy_sh_tests.sh                      # deploy.sh health checks
 ```
+
+The deploy-script tests run each check against a local stub server (`tests/deploy/health_stub_server.py`, needs Python 3.7+), which counts the responses it sends per path and status. Every HTTP case checks that its route was served the expected number of times, and every failure case checks the reason the check reported. They load the scripts' functions without deploying: `deploy.ps1` skips `Main` when dot-sourced, and `deploy.sh` skips `main` when sourced. The `Deploy script tests` GitHub Actions workflow runs the Pester tests under Windows PowerShell 5.1 and PowerShell 7, and the Bash tests on Linux and on Windows (Git Bash) with jq required.
 
 **Windows Smart App Control.** On machines with Smart App Control turned on, freshly built test DLLs may be skipped with *"An Application Control policy has blocked this file"*. That's a machine policy, not a test failure. Run the tests in a Linux SDK container instead:
 

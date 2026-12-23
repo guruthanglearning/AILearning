@@ -364,5 +364,6 @@ function Main {
     Write-Success "🎉 Deployment completed successfully!"
 }
 
-# Execute main function
-Main
+# Execute main function, unless the script is dot-sourced (the health-check tests in
+# tests/deploy load its functions that way)
+if ($MyInvocation.InvocationName -ne '.') { Main }

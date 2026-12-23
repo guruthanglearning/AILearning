@@ -13,6 +13,7 @@ on stderr.
 """
 
 import asyncio
+import os
 import sys
 
 from mcp import ClientSession, StdioServerParameters
@@ -24,7 +25,9 @@ TIMEOUT_SECONDS = 20
 
 
 async def probe() -> str:
-    params = StdioServerParameters(command=sys.executable, args=[SERVER_SCRIPT])
+    # Pass the container's full environment (the SDK's default is a restricted one),
+    # so the probed server sees MCP_SERVER_NAME, LOG_LEVEL and the rest as deployed.
+    params = StdioServerParameters(command=sys.executable, args=[SERVER_SCRIPT], env=dict(os.environ))
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             init = await session.initialize()

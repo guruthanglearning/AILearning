@@ -160,6 +160,11 @@ function Test-McpHandshake {
     $probe = Get-Content -Raw -Path (Join-Path $PROJECT_DIR "mcp_health_probe.py")
     $job = Start-Job -ScriptBlock {
         param($Name, $Code)
+        # The running check is inside the timed job too, so a frozen Docker can't hang the loop
+        $state = docker inspect -f "{{.State.Running}}" $Name 2>&1 | ForEach-Object { "$_" }
+        if ($LASTEXITCODE -ne 0 -or ($state -join "").Trim() -ne "true") {
+            return [pscustomobject]@{ ExitCode = 1; Output = "container not running ($(($state -join ' ').Trim()))" }
+        }
         $out = $Code | docker exec -i $Name python - 2>&1 | ForEach-Object { "$_" }
         [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($out -join "`n") }
     } -ArgumentList $ContainerName, $probe
@@ -178,19 +183,19 @@ function Test-McpHandshake {
 function Wait-ContainerReady {
     param($ContainerName, $TimeoutSeconds = 60)
 
+    # Every Docker call in this loop runs inside Test-McpHandshake's timed job, so the
+    # wait ends at most one probe (<= 30 s) past the deadline even if Docker hangs.
     Write-Step "Waiting for the MCP server to pass a handshake (up to $TimeoutSeconds s)..."
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $last = "container not running"
     while ((Get-Date) -lt $deadline) {
-        if (Test-ContainerRunning $ContainerName) {
-            $remaining = [int][Math]::Ceiling(($deadline - (Get-Date)).TotalSeconds)
-            $check = Test-McpHandshake $ContainerName -TimeoutSeconds ([Math]::Max(5, [Math]::Min(30, $remaining)))
-            $last = $check.Detail
-            if ($check.Ok) {
-                Write-Success $check.Detail
-                return $true
-            }
+        $remaining = [int][Math]::Ceiling(($deadline - (Get-Date)).TotalSeconds)
+        $check = Test-McpHandshake $ContainerName -TimeoutSeconds ([Math]::Max(5, [Math]::Min(30, $remaining)))
+        $last = $check.Detail
+        if ($check.Ok) {
+            Write-Success $check.Detail
+            return $true
         }
         Start-Sleep -Seconds 2
         Write-Host "." -NoNewline

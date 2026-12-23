@@ -2,8 +2,9 @@
 
 Binds 127.0.0.1 on a free port, prints the port on the first line of stdout, and
 serves fixed responses by path until killed. Standard library only (Python 3.7+).
-GET /__stats returns a JSON object of request counts per path, so tests can check
-which requests were really made (e.g. that a redirect target was never requested).
+GET /__stats returns a JSON object of request counts per path, and GET /__served counts
+per "<path> <status>", so tests can check which requests were really made (e.g. that a
+redirect target was never requested) and what each one actually got back.
 """
 
 import json
@@ -39,14 +40,15 @@ ROUTES = {
 }
 
 HITS = Counter()
+SERVED = Counter()
 HITS_LOCK = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/__stats":
+        if self.path in ("/__stats", "/__served"):
             with HITS_LOCK:
-                body = json.dumps(dict(HITS)).encode()
+                body = json.dumps(dict(HITS if self.path == "/__stats" else SERVED)).encode()
             self.send_response(200)
             self.send_header("Content-Type", JSON)
             self.send_header("Content-Length", str(len(body)))
@@ -62,6 +64,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             route = ROUTES.get(self.path, (404, TEXT, b"not found", {}))
         status, ctype, body, extra = route
+        with HITS_LOCK:
+            SERVED[f"{self.path} {status}"] += 1
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))

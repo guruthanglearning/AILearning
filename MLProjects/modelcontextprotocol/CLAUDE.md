@@ -23,7 +23,7 @@ D:/Study/AILearning/shared_Environment/Scripts/python.exe test_stock_client_args
 .\run_stock_tests.ps1
 
 # Docker lifecycle (per repo-root policy: local Docker build/run needs no permission ask; only pushing images to a remote registry would)
-.\deploy_mcp_stock_docker.ps1 -Action deploy    # build + run; exits 1 unless the server answers an MCP handshake (tools/list lists get_stock_price)
+.\deploy_mcp_stock_docker.ps1 -Action deploy    # build + run; exits 1 unless mcp_health_probe.py (MCP SDK client, run in the container) completes initialize + tools/list with get_stock_price
 .\deploy_mcp_stock_docker.ps1 -Action status
 .\deploy_mcp_stock_docker.ps1 -Action logs
 .\deploy_mcp_stock_docker.ps1 -Action rebuild -Force

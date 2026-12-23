@@ -23,27 +23,31 @@ function Write-Step { param($Message) Write-Host "🔧 $Message" -ForegroundColo
 
 # Check if Docker is running
 function Test-DockerRunning {
-    try {
-        $null = docker version 2>$null
-        return $true
-    }
-    catch {
-        return $false
-    }
+    $null = & { $ErrorActionPreference = 'Continue'; docker version 2>$null }
+    return ($LASTEXITCODE -eq 0)
+}
+
+# List container names; throws if Docker can't be queried, so "can't tell" is never
+# mistaken for "not there" (which would let stop/status report success).
+function Get-ContainerNames {
+    param([switch]$All)
+    $listArgs = @("ps", "--format", "{{.Names}}")
+    if ($All) { $listArgs += "-a" }
+    $names = & { $ErrorActionPreference = 'Continue'; docker @listArgs 2>$null }
+    if ($LASTEXITCODE -ne 0) { throw "Can't query Docker (docker ps exit code $LASTEXITCODE). Is Docker Desktop running?" }
+    return @($names)
 }
 
 # Check if container exists
 function Test-ContainerExists {
     param($ContainerName)
-    $containers = docker ps -a --format "{{.Names}}" 2>$null
-    return $containers -contains $ContainerName
+    return (Get-ContainerNames -All) -ccontains $ContainerName
 }
 
 # Check if container is running
 function Test-ContainerRunning {
     param($ContainerName)
-    $runningContainers = docker ps --format "{{.Names}}" 2>$null
-    return $runningContainers -contains $ContainerName
+    return (Get-ContainerNames) -ccontains $ContainerName
 }
 
 # Stop and remove existing container
@@ -128,7 +132,7 @@ function Deploy-WithDockerRun {
         "-e", "MCP_SERVER_SOURCE=Docker_YFinance_Server",
         "-e", "PYTHONUNBUFFERED=1",
         "-e", "LOG_LEVEL=INFO",
-        "--stdin-open",
+        "--interactive",
         "--tty",
         $ImageName
     )
@@ -145,48 +149,54 @@ function Deploy-WithDockerRun {
     }
 }
 
-# MCP handshake through the container: initialize, the initialized notification, then
-# tools/list. Returns $true only if tools/list answers with the get_stock_price tool,
-# which proves the server actually starts and speaks MCP (not just that Python runs).
+# MCP handshake through the container, done by mcp_health_probe.py with the MCP SDK's
+# own client (staged initialize -> initialized -> tools/list; exact tool name). The
+# probe is piped in on stdin, so the image needs no extra file. It has its own 20 s
+# limit, and the job wait below caps the docker exec too, so a hung server can't
+# stall the deploy. Returns @{ Ok = bool; Detail = string }.
 function Test-McpHandshake {
-    param($ContainerName)
+    param($ContainerName, [int]$TimeoutSeconds = 30)
 
-    $requests = @(
-        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"deploy-check","version":"1.0"}}}',
-        '{"jsonrpc":"2.0","method":"notifications/initialized"}',
-        '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-    ) -join "`n"
+    $probe = Get-Content -Raw -Path (Join-Path $PROJECT_DIR "mcp_health_probe.py")
+    $job = Start-Job -ScriptBlock {
+        param($Name, $Code)
+        $out = $Code | docker exec -i $Name python - 2>&1 | ForEach-Object { "$_" }
+        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($out -join "`n") }
+    } -ArgumentList $ContainerName, $probe
 
-    $output = & { $ErrorActionPreference = 'Continue'; $requests | docker exec -i $ContainerName python /app/mcp_stock_server.py 2>$null }
-    foreach ($line in @($output)) {
-        if (-not ([string]$line).Trim().StartsWith('{')) { continue }
-        try { $msg = $line | ConvertFrom-Json } catch { continue }
-        if ($msg.PSObject.Properties.Name -contains 'id' -and $msg.id -eq 2 -and
-            $msg.PSObject.Properties.Name -contains 'result' -and
-            @($msg.result.tools | ForEach-Object { $_.name }) -contains 'get_stock_price') {
-            return $true
-        }
+    if (-not (Wait-Job $job -Timeout $TimeoutSeconds)) {
+        Stop-Job $job; Remove-Job $job -Force
+        return @{ Ok = $false; Detail = "probe still running after $TimeoutSeconds s" }
     }
-    return $false
+    $result = Receive-Job $job | Select-Object -Last 1
+    Remove-Job $job -Force
+    if ($null -eq $result) { return @{ Ok = $false; Detail = "probe returned nothing" } }
+    return @{ Ok = ($result.ExitCode -eq 0); Detail = $result.Output.Trim() }
 }
 
-# Wait for the container to run and answer an MCP handshake
+# Wait for the container to run and pass the MCP handshake probe
 function Wait-ContainerReady {
     param($ContainerName, $TimeoutSeconds = 60)
 
-    Write-Step "Waiting for the MCP server to answer a handshake..."
+    Write-Step "Waiting for the MCP server to pass a handshake (up to $TimeoutSeconds s)..."
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $last = "container not running"
     while ((Get-Date) -lt $deadline) {
-        if ((Test-ContainerRunning $ContainerName) -and (Test-McpHandshake $ContainerName)) {
-            Write-Success "MCP server answered initialize and tools/list (get_stock_price listed)"
-            return $true
+        if (Test-ContainerRunning $ContainerName) {
+            $remaining = [int][Math]::Ceiling(($deadline - (Get-Date)).TotalSeconds)
+            $check = Test-McpHandshake $ContainerName -TimeoutSeconds ([Math]::Max(5, [Math]::Min(30, $remaining)))
+            $last = $check.Detail
+            if ($check.Ok) {
+                Write-Success $check.Detail
+                return $true
+            }
         }
         Start-Sleep -Seconds 2
         Write-Host "." -NoNewline
     }
 
-    Write-Error "MCP server didn't answer a handshake within $TimeoutSeconds seconds"
+    Write-Error "MCP server didn't pass a handshake within $TimeoutSeconds seconds. Last result: $last"
     return $false
 }
 

@@ -153,7 +153,8 @@ function Set-KubernetesApiKeySecret {
     param(
         [Parameter(Mandatory)][string]$Key,
         [Parameter(Mandatory)][string]$Namespace,
-        [string]$Name = 'agent-secrets'
+        [string]$Name = 'agent-secrets',
+        [string]$Context
     )
 
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Key))
@@ -167,6 +168,7 @@ type: Opaque
 data:
   ANTHROPIC_API_KEY: $encoded
 "@
-    $manifest | kubectl apply -f - | Out-Host
+    $contextArgs = if ($Context) { @('--context', $Context) } else { @() }
+    $manifest | kubectl @contextArgs apply -f - | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "kubectl failed to apply secret '$Name'." }
 }

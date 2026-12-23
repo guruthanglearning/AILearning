@@ -38,6 +38,7 @@ Write-Host "================================================" -ForegroundColor C
 if ($Down) {
     Write-Host "`nStopping containers..." -ForegroundColor Yellow
     docker compose -f $Compose down
+    if ($LASTEXITCODE -ne 0) { Write-Error "docker compose down failed."; exit 1 }
     Write-Host "Containers stopped." -ForegroundColor Green
     exit 0
 }
@@ -66,8 +67,8 @@ if ($LASTEXITCODE -ne 0) { Write-Error "Docker Compose up failed."; exit 1 }
 Write-Host "`n[4/4] Waiting for services to be healthy..." -ForegroundColor Yellow
 try {
     Assert-Healthy -Checks @(
-        @{ Name = "Orchestrator API"; Url = "http://localhost:5000/health" },
-        @{ Name = "UI";               Url = "http://localhost:3000/" }
+        @{ Name = "Orchestrator API"; Url = "http://localhost:5000/health"; Contains = '"status":"healthy"' },
+        @{ Name = "UI";               Url = "http://localhost:3000/";       Contains = "<title>MultiAgent Dev Team</title>" }
     )
 } catch {
     Write-Host $_.Exception.Message -ForegroundColor Red

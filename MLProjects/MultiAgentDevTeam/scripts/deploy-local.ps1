@@ -41,6 +41,13 @@ Write-Host "================================================" -ForegroundColor C
 # Resolve the API key; the Orchestrator reads it from this process's environment
 $null = Resolve-AnthropicApiKey -ApiKey $ApiKey
 
+# Port 5000 must be free: if Docker or an earlier run already serves it, the health
+# check in step 4 would pass for the wrong process. Checked first, so it fails fast.
+if (Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue) {
+    Write-Error "Port 5000 is already in use (Docker deployment or an earlier run?). Stop it first, e.g. .\scripts\deploy-docker.ps1 -Down"
+    exit 1
+}
+
 # Step 1: Restore
 Write-Host "`n[1/5] Restoring NuGet packages..." -ForegroundColor Yellow
 dotnet restore $Root
@@ -78,10 +85,11 @@ for ($i = 1; $i -le 20; $i++) {
         $r = Invoke-WebRequest -Uri "http://localhost:5000/health" -UseBasicParsing -TimeoutSec 3
         if ($r.StatusCode -eq 200) { $ready = $true; break }
     } catch {}
+    if ($orchestrator.HasExited) { break }
     Write-Host "  Waiting for Orchestrator... attempt $i/20" -ForegroundColor DarkGray
 }
-if (-not $ready) {
-    Write-Host "Orchestrator health check timed out; stopping it." -ForegroundColor Red
+if (-not $ready -or $orchestrator.HasExited) {
+    Write-Host "Orchestrator didn't become healthy (exited or timed out); stopping it." -ForegroundColor Red
     if (-not $orchestrator.HasExited) { taskkill /PID $orchestrator.Id /T /F | Out-Null }
     exit 1
 } else {
@@ -104,11 +112,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "npm ci failed." }
     }
     npm run dev
+    if ($LASTEXITCODE -ne 0) { throw "npm run dev failed (exit code $LASTEXITCODE)." }
 } finally {
     Pop-Location
     if ($null -ne $orchestrator -and -not $orchestrator.HasExited) {
         Write-Host "`nStopping Orchestrator (PID $($orchestrator.Id))..." -ForegroundColor Yellow
-        Stop-Process -Id $orchestrator.Id -Force -ErrorAction SilentlyContinue
+        taskkill /PID $orchestrator.Id /T /F | Out-Null
         Write-Host "Orchestrator stopped." -ForegroundColor Green
     }
 }

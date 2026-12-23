@@ -1,10 +1,15 @@
 """Stub HTTP server for the Pester tests of scripts/powershell/Assert-Healthy.ps1.
 
 Binds 127.0.0.1 on a free port, prints the port on the first line of stdout, and
-serves fixed responses by path until killed. Standard library only.
+serves fixed responses by path until killed. Standard library only (Python 3.7+).
+GET /__stats returns a JSON object of request counts per path, so tests can check
+which requests were really made (e.g. that a redirect target was never requested).
 """
 
+import json
 import sys
+import threading
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 JSON = "application/json"
@@ -27,12 +32,29 @@ ROUTES = {
     "/json-invalid": (200, JSON, b'{"status": "healthy"', {}),
     "/json-empty-object": (200, JSON, b"{}", {}),
     "/server-error": (500, JSON, b'{"status": "healthy"}', {}),
-    "/redirect": (302, TEXT, b"", {"Location": "/json-healthy"}),
+    "/redirect": (302, TEXT, b"", {"Location": "/redirect-target"}),
+    "/redirect-target": (200, JSON, b'{"status": "healthy"}', {}),
+    "/retry-count": (200, TEXT, b"not ok", {}),
+    "/multi-good": (200, JSON, b'{"status": "healthy"}', {}),
 }
+
+HITS = Counter()
+HITS_LOCK = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/__stats":
+            with HITS_LOCK:
+                body = json.dumps(dict(HITS)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", JSON)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        with HITS_LOCK:
+            HITS[self.path] += 1
         if self.path == "/host-check":
             # Healthy only when the Host header names the expected virtual host
             ok = self.headers.get("Host", "").split(":")[0] == "api.example.test"

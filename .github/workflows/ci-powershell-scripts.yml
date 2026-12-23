@@ -37,21 +37,23 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Pester 5.x only (5.5 or later, below 6): the tests use Pester 5 syntax
       - name: Install Pester 5
         run: |
           $PSVersionTable.PSVersion.ToString()
-          if (-not (Get-Module -ListAvailable Pester | Where-Object { $_.Version -ge [version]"5.5" })) {
+          $p5 = { $_.Version -ge [version]"5.5" -and $_.Version -lt [version]"6.0" }
+          if (-not (Get-Module -ListAvailable Pester | Where-Object $p5)) {
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            Install-Module Pester -MinimumVersion 5.5 -Scope CurrentUser -Force -SkipPublisherCheck
+            Install-Module Pester -MinimumVersion 5.5 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
           }
-          (Get-Module -ListAvailable Pester | Sort-Object Version -Descending | Select-Object -First 1).Version.ToString()
+          (Get-Module -ListAvailable Pester | Where-Object $p5 | Sort-Object Version -Descending | Select-Object -First 1).Version.ToString()
 
       - name: creditcardfrauddetection Assert-Healthy
         working-directory: MLProjects/creditcardfrauddetection
         env:
           HEALTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
-          Import-Module Pester -MinimumVersion 5.5
+          Import-Module Pester -MinimumVersion 5.5 -MaximumVersion 5.99.99
           $c = New-PesterConfiguration
           $c.Run.Path = "tests/powershell"
           $c.Run.Exit = $true

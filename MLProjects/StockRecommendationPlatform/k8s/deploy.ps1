@@ -54,6 +54,26 @@ function Invoke-Native {
     if ($LASTEXITCODE -ne 0) { throw "$What failed (exit code $LASTEXITCODE)." }
 }
 
+# Runs a native command and returns its stdout lines only; stderr (warnings, progress)
+# is kept apart so it can never pass for output, and a non-zero exit throws with it.
+function Invoke-Captured {
+    param([string]$What, [scriptblock]$Command)
+    $errFile = [IO.Path]::GetTempFileName()
+    try {
+        $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = -1
+        $out = @(& $Command 2>$errFile | ForEach-Object { [string]$_ })
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+            $err = (Get-Content -Raw $errFile -ErrorAction SilentlyContinue)
+            throw "$What failed (exit code $code): $err"
+        }
+        return ,$out
+    } finally {
+        Remove-Item $errFile -ErrorAction SilentlyContinue
+    }
+}
+
 # True if the body is a JSON object whose top-level "status" is exactly the expected string
 function Test-JsonStatus([string]$Body, [string]$Expected) {
     if (-not $Body.TrimStart().StartsWith('{')) { return $false }
@@ -103,22 +123,29 @@ function Test-Endpoint([hashtable]$Check) {
 # the node recorded one, its repo digest. Matching a whole 64-hex hash can't hit another image.
 function Assert-ImageFresh([string]$Context, [string]$Deploy, [string]$Image) {
     if ($Context -eq "kind-stockresearch") {
-        $raw = docker exec "$KindCluster-control-plane" crictl inspecti -o json "docker.io/library/$Image"
-        if ($LASTEXITCODE -ne 0) { throw "Can't inspect $Image on the kind node." }
-        $status = ($raw | Out-String | ConvertFrom-Json).status
+        $raw = Invoke-Captured "crictl inspecti $Image on the kind node" { docker exec "$KindCluster-control-plane" crictl inspecti -o json "docker.io/library/$Image" }
+        $status = (($raw -join "`n") | ConvertFrom-Json).status
         $expected = @([string]$status.id) + @(@($status.repoDigests) | Where-Object { $_ } | ForEach-Object { ($_ -split "@")[-1] })
     } else {
-        $id = (docker image inspect $Image --format "{{.Id}}")
-        if ($LASTEXITCODE -ne 0) { throw "Can't inspect local image $Image." }
-        $expected = @(([string]$id).Trim())
+        # The runtime may report the image ID or a repo digest, so accept either
+        $raw = Invoke-Captured "docker image inspect $Image" { docker image inspect $Image --format "{{.Id}}{{range .RepoDigests}} {{.}}{{end}}" }
+        $expected = @((($raw -join " ") -split "\s+") | Where-Object { $_ } | ForEach-Object { ($_ -split "@")[-1] })
     }
     $expected = @($expected | Where-Object { $_ -cmatch '^sha256:[0-9a-f]{64}$' })
     if (-not $expected) { throw "No image hash found for $Image on $Context." }
-    $pods = (kubectl --context $Context -n $Namespace get pods -l "app=$Deploy" -o json | Out-String | ConvertFrom-Json).items |
+    $raw = Invoke-Captured "kubectl get pods -l app=$Deploy (on $Context)" { kubectl --context $Context -n $Namespace get pods -l "app=$Deploy" -o json }
+    $pods = @((($raw -join "`n") | ConvertFrom-Json).items) |
         Where-Object { -not $_.metadata.PSObject.Properties['deletionTimestamp'] -and $_.status.phase -eq "Running" }
     if (-not $pods) { throw "No running $Deploy pods on $Context." }
     foreach ($pod in @($pods)) {
-        foreach ($cs in @($pod.status.containerStatuses)) {
+        # The app container (named like the deployment) must be reported; every container
+        # in the pod must then run the new image
+        $statuses = @()
+        if ($pod.status.PSObject.Properties['containerStatuses']) { $statuses = @($pod.status.containerStatuses) }
+        if (-not @($statuses | Where-Object { [string]::Equals([string]$_.name, $Deploy, [StringComparison]::Ordinal) })) {
+            throw "$Context pod $($pod.metadata.name) reports no '$Deploy' container status."
+        }
+        foreach ($cs in $statuses) {
             $imageId = [string]$cs.imageID
             if (-not @($expected | Where-Object { $imageId.EndsWith($_, [StringComparison]::Ordinal) })) {
                 throw "$Context pod $($pod.metadata.name) runs $imageId, not the new $Image ($($expected -join ' or '))."
@@ -133,13 +160,11 @@ $tools = @("docker", "kubectl")
 if ($Clusters -contains "kind-stockresearch") { $tools += "kind" }
 foreach ($tool in $tools) { $null = Get-Command $tool -CommandType Application -ErrorAction Stop }
 
-$known = @(& { $ErrorActionPreference = 'Continue'; kubectl config get-contexts -o name 2>&1 })
-if ($LASTEXITCODE -ne 0) { throw "kubectl config get-contexts failed: $($known -join ' ')" }
+$known = Invoke-Captured "kubectl config get-contexts" { kubectl config get-contexts -o name }
 foreach ($ctx in $Clusters) {
     if (-not ($known -ccontains $ctx)) { throw "kubectl context '$ctx' not found. Known: $($known -join ', ')" }
-    $out = @(& { $ErrorActionPreference = 'Continue'; kubectl --context $ctx -n $Namespace get secret stockresearch-secret --ignore-not-found -o name 2>&1 })
-    if ($LASTEXITCODE -ne 0) { throw "Can't reach cluster '$ctx' to check its secret: $($out -join ' ')" }
-    if (-not ($out -join "").Trim()) {
+    $out = Invoke-Captured "Checking the secret on cluster '$ctx'" { kubectl --context $ctx -n $Namespace get secret stockresearch-secret --ignore-not-found -o name }
+    if (-not ($out | Where-Object { [string]::Equals($_.Trim(), "secret/stockresearch-secret", [StringComparison]::Ordinal) })) {
         throw "Cluster '$ctx' has no '$Namespace/stockresearch-secret'. Do the one-time setup in the README's Kubernetes section first."
     }
 }

@@ -107,7 +107,10 @@ run_tests() {
     # Run TorchSharp Inspector tests
     if [ -d "TorchSharpInspector.Tests" ]; then
         log_info "Running TorchSharp Inspector tests..."
-        dotnet test TorchSharpInspector.Tests --configuration $BUILD_CONFIG --logger "console;verbosity=minimal"
+        if ! dotnet test TorchSharpInspector.Tests --configuration $BUILD_CONFIG --logger "console;verbosity=minimal"; then
+            log_error "Tests failed; not deploying. Fix them, or pass --skip-tests to deploy anyway."
+            exit 1
+        fi
     fi
     
     log_success "Tests completed"
@@ -207,43 +210,38 @@ resolve_ports() {
     return 0
 }
 
-# Verify deployment
+# One endpoint must answer HTTP 200 with the expected body within ~1 minute.
+# A bare 200 isn't enough (another app on the port can answer any path), so each check
+# has a rule: exact (trimmed body equals), contains (body includes) or json_ok (a JSON
+# object whose top-level "database" is "ok", for Grafana's /api/health).
+check_endpoint() {
+    local name=$1 url=$2 rule=$3 expected=$4 body="" attempt
+    for attempt in $(seq 1 12); do
+        if body=$(curl -fsS --max-time 5 "$url" 2>&1); then
+            case "$rule" in
+                exact)    [ "$(printf '%s' "$body" | tr -d '[:space:]')" = "$expected" ] && { log_success "$name is healthy ($url)"; return 0; } ;;
+                contains) case "$body" in *"$expected"*) log_success "$name is healthy ($url)"; return 0 ;; esac ;;
+                json_ok)  printf '%s' "$body" | grep -qE '^[[:space:]]*\{' && printf '%s' "$body" | grep -qE '"database"[[:space:]]*:[[:space:]]*"ok"' && { log_success "$name is healthy ($url)"; return 0; } ;;
+            esac
+        fi
+        [ "$attempt" -lt 12 ] && sleep 5
+    done
+    log_error "$name failed its health check ($url): last response: ${body:0:120}"
+    return 1
+}
+
+# Verify deployment: every service must pass, or the deployment fails (exit 1)
 verify_deployment() {
     log_info "Verifying deployment..."
-    
-    # Check API health
-    if curl -f -s "http://localhost:8080/health" > /dev/null; then
-        log_success "NanoGPT API is responding"
-    else
-        log_warning "NanoGPT API health check failed"
-    fi
-    
-    # Check Dashboard
-    if curl -f -s "http://localhost:5169/health" > /dev/null; then
-        log_success "NanoGPT Dashboard is responding"
-    else
-        log_warning "NanoGPT Dashboard health check failed"
-    fi
-    
-    # Check TorchSharp Inspector
-    if curl -f -s "http://localhost:8082/api/health" > /dev/null; then
-        log_success "TorchSharp Inspector is responding"
-    else
-        log_warning "TorchSharp Inspector health check failed"
-    fi
-    
-    # Check Grafana
-    if curl -f -s "http://localhost:$GRAFANA_PORT" > /dev/null; then
-        log_success "Grafana is responding"
-    else
-        log_warning "Grafana health check failed"
-    fi
-    
-    # Check Prometheus
-    if curl -f -s "http://localhost:$PROMETHEUS_PORT" > /dev/null; then
-        log_success "Prometheus is responding"
-    else
-        log_warning "Prometheus health check failed"
+    local failed=0
+    check_endpoint "NanoGPT API"          "http://localhost:8080/health"                exact    "Healthy" || failed=1
+    check_endpoint "NanoGPT Dashboard"    "http://localhost:5169/health"                exact    "Healthy" || failed=1
+    check_endpoint "TorchSharp Inspector" "http://localhost:8082/api/health"            exact    "Healthy" || failed=1
+    check_endpoint "Grafana"              "http://localhost:$GRAFANA_PORT/api/health"   json_ok  ""        || failed=1
+    check_endpoint "Prometheus"           "http://localhost:$PROMETHEUS_PORT/-/ready"   contains "Ready"   || failed=1
+    if [ "$failed" -ne 0 ]; then
+        log_error "Deployment is not healthy. Check 'docker compose ps' and 'docker compose logs'."
+        exit 1
     fi
 }
 

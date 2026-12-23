@@ -119,7 +119,7 @@ function Test-Endpoint([hashtable]$Check) {
 
 # The image each running (not terminating) pod of a deployment uses must be the one this
 # run produced. A pod's imageID ends in a full sha256 hash: on Docker Desktop the local
-# image ID; on kind the node's image ID for the tag (which `kind load` just set) or, when
+# image ID or one of its repo digests; on kind the node's image ID for the tag (which `kind load` just set) or, when
 # the node recorded one, its repo digest. Matching a whole 64-hex hash can't hit another image.
 function Assert-ImageFresh([string]$Context, [string]$Deploy, [string]$Image) {
     if ($Context -eq "kind-stockresearch") {

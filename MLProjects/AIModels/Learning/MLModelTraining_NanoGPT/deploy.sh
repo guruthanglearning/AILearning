@@ -242,7 +242,14 @@ check_endpoint() {
     local tmp err
     tmp=$(mktemp); err=$(mktemp)
     for attempt in $(seq 1 12); do
-        if code=$(curl -sS --max-time 5 -o "$tmp" -w '%{http_code}' "$url" 2>"$err"); then
+        # -q first: ignore ~/.curlrc, which could turn redirect-following back on
+        if code=$(curl -q -sS --max-time 5 -o "$tmp" -w '%{http_code}' "$url" 2>"$err"); then
+            # Bash drops NUL bytes when capturing, so reject them before reading the body
+            if [ "$(tr -d '\000' < "$tmp" | wc -c)" -ne "$(wc -c < "$tmp")" ]; then
+                last="body contains NUL bytes"
+                if [ "$attempt" -lt 12 ]; then sleep 5; fi
+                continue
+            fi
             body=$(cat "$tmp")
             body="${body#"${body%%[![:space:]]*}"}"
             body="${body%"${body##*[![:space:]]}"}"

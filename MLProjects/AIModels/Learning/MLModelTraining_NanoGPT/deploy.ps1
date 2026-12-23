@@ -253,7 +253,7 @@ function Test-Endpoint {
             $Body = [string]$Body
             if ($Response.StatusCode -ne 200) {
                 $last = "HTTP $($Response.StatusCode)"
-            } elseif ($Check.ContainsKey("Exact") -and $Body.Trim() -cne $Check.Exact) {
+            } elseif ($Check.ContainsKey("Exact") -and -not [string]::Equals($Body.Trim(), $Check.Exact, [StringComparison]::Ordinal)) {
                 $last = "body isn't '$($Check.Exact)'"
             } elseif ($Check.ContainsKey("JsonField") -and -not (Test-JsonField $Body $Check.JsonField $Check.JsonValue)) {
                 $last = "JSON field '$($Check.JsonField)' isn't '$($Check.JsonValue)'"
@@ -271,8 +271,9 @@ function Test-Endpoint {
 function Test-JsonField([string]$Body, [string]$Field, [string]$Expected) {
     if (-not $Body.TrimStart().StartsWith('{')) { return $false }
     try { $Json = $Body | ConvertFrom-Json } catch { return $false }
-    if (-not ($Json.PSObject.Properties.Name -ccontains $Field)) { return $false }
-    return ($Json.$Field -is [string]) -and ($Json.$Field -ceq $Expected)
+    # Ordinal comparisons: Windows PowerShell's -ceq/-ccontains are linguistic and ignore e.g. NUL
+    if (-not @($Json.PSObject.Properties.Name | Where-Object { [string]::Equals($_, $Field, [StringComparison]::Ordinal) })) { return $false }
+    return ($Json.$Field -is [string]) -and [string]::Equals($Json.$Field, $Expected, [StringComparison]::Ordinal)
 }
 
 # Every service must pass its check, or the deployment fails (exit 1)

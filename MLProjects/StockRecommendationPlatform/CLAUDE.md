@@ -61,11 +61,9 @@ Both scripts cover every page and exit 1 when any check fails, so a non-zero exi
 - Local dev: `node frontend/scripts/validate_local_deep.js` (targets `http://localhost:3001`)
 
 ### Deploy to Kubernetes after every merged PR
-1. From `main`, run `.\k8s\build.ps1`. It exits non-zero if either Docker build fails; stop there, since the clusters would otherwise restart on the old images. If the PR changed anything under `k8s\`, apply it to both clusters first (`kubectl --context <ctx> apply -k k8s\`). Then roll out to **both** clusters:
-   - Docker Desktop: `kubectl --context docker-desktop -n stockresearch rollout restart deploy/backend deploy/frontend`
-   - kind: `kind load docker-image stockresearch-backend:latest stockresearch-frontend:k8s --name stockresearch`, then the same rollout restart with `--context kind-stockresearch`.
-2. Verify: `rollout status` succeeds with new pods Running; the changed API routes return correct data on each cluster's backend (Docker Desktop via `http://api.stockresearch.local`, kind via `http://localhost:30810`); changed UI pages return 200 with no console errors (Playwright with `channel="msedge"`).
-   - The frontend image has `NEXT_PUBLIC_API_URL=http://api.stockresearch.local` baked in at build time, so the kind UI on `localhost:30300` calls the **Docker Desktop** backend. A kind UI check only proves the kind frontend renders; verify the kind backend through its API on `localhost:30810`.
+1. From `main`, run `.\k8s\deploy.ps1` (add `-ApplyManifests` if the PR changed anything under `k8s\`). It builds both images, loads them into kind, restarts `backend`/`frontend` on **both** clusters, waits for the rollouts, and checks each cluster's backend (`/healthz` → `{"status":"ok"}`) and frontend (page title). It exits 1 on any failure; stop and fix it then.
+   - The frontend image has `NEXT_PUBLIC_API_URL=http://api.stockresearch.local` baked in at build time, so the kind UI on `localhost:30300` calls the **Docker Desktop** backend. The script's kind frontend check only proves it renders; the kind backend is checked on `localhost:30810`.
+2. Then check what the PR changed: the changed API routes return correct data on each cluster's backend (Docker Desktop via `http://api.stockresearch.local`, kind via `http://localhost:30810`), and the changed UI pages return 200 with no console errors (Playwright with `channel="msedge"`).
 3. Open the changed page from the Docker Desktop ingress in Edge, `http://app.stockresearch.local/<page>`, and report the result for each cluster.
 
 Gotcha: `localhost:30300` and `localhost:30810` are held by wslrelay and reach the **kind** cluster, not Docker Desktop. If kind still runs an old image, they serve stale code or 404.

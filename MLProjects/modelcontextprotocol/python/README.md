@@ -513,7 +513,7 @@ Use the comprehensive deployment script for easy Docker management:
 - ✅ Builds the Docker image (with optional no-cache)
 - ✅ Manages container lifecycle (stop/remove existing)
 - ✅ Deploys using Docker Compose or direct Docker run
-- ✅ Waits for container readiness
+- ✅ Validates the deployment with a real MCP handshake (`initialize`, then `tools/list` through `docker exec -i`), and exits 1 unless `get_stock_price` is listed within 60 s. `start` and `restart` run the same check. Checking that the container is "Up" isn't enough: a crashing server restarts in a loop and looks up between crashes.
 - ✅ Shows status and next steps
 
 ### Manual Docker Commands

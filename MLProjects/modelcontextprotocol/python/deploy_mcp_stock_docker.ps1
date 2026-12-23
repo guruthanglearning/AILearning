@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 # Deploy MCP Stock Server Docker Container
 # This script builds, deploys, and manages the MCP Stock Server Docker container
 
@@ -145,29 +145,48 @@ function Deploy-WithDockerRun {
     }
 }
 
-# Wait for container to be ready
-function Wait-ContainerReady {
-    param($ContainerName, $TimeoutSeconds = 30)
-    
-    Write-Step "Waiting for container to be ready..."
-    
-    $timeout = $TimeoutSeconds
-    while ($timeout -gt 0) {
-        if (Test-ContainerRunning $ContainerName) {
-            # Test if the container is responding
-            $testResult = docker exec $ContainerName python -c "import sys; print('Container Ready'); sys.exit(0)" 2>$null
-            if ($LASTEXITCODE -eq 0) {
-                Write-Success "Container is ready and responding"
-                return $true
-            }
+# MCP handshake through the container: initialize, the initialized notification, then
+# tools/list. Returns $true only if tools/list answers with the get_stock_price tool,
+# which proves the server actually starts and speaks MCP (not just that Python runs).
+function Test-McpHandshake {
+    param($ContainerName)
+
+    $requests = @(
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"deploy-check","version":"1.0"}}}',
+        '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+        '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+    ) -join "`n"
+
+    $output = & { $ErrorActionPreference = 'Continue'; $requests | docker exec -i $ContainerName python /app/mcp_stock_server.py 2>$null }
+    foreach ($line in @($output)) {
+        if (-not ([string]$line).Trim().StartsWith('{')) { continue }
+        try { $msg = $line | ConvertFrom-Json } catch { continue }
+        if ($msg.PSObject.Properties.Name -contains 'id' -and $msg.id -eq 2 -and
+            $msg.PSObject.Properties.Name -contains 'result' -and
+            @($msg.result.tools | ForEach-Object { $_.name }) -contains 'get_stock_price') {
+            return $true
         }
-        
+    }
+    return $false
+}
+
+# Wait for the container to run and answer an MCP handshake
+function Wait-ContainerReady {
+    param($ContainerName, $TimeoutSeconds = 60)
+
+    Write-Step "Waiting for the MCP server to answer a handshake..."
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if ((Test-ContainerRunning $ContainerName) -and (Test-McpHandshake $ContainerName)) {
+            Write-Success "MCP server answered initialize and tools/list (get_stock_price listed)"
+            return $true
+        }
         Start-Sleep -Seconds 2
-        $timeout -= 2
         Write-Host "." -NoNewline
     }
-    
-    Write-Error "Container failed to become ready within $TimeoutSeconds seconds"
+
+    Write-Error "MCP server didn't answer a handshake within $TimeoutSeconds seconds"
     return $false
 }
 
@@ -269,13 +288,14 @@ switch ($Action.ToLower()) {
         if (Test-ContainerExists $CONTAINER_NAME) {
             Write-Step "Starting container: $CONTAINER_NAME"
             docker start $CONTAINER_NAME
-            if ($LASTEXITCODE -eq 0) {
-                Write-Success "Container started successfully"
-                Show-ContainerStatus $CONTAINER_NAME
-            }
+            if ($LASTEXITCODE -ne 0) { Write-Error "docker start failed"; exit 1 }
+            if (-not (Wait-ContainerReady $CONTAINER_NAME)) { exit 1 }
+            Write-Success "Container started successfully"
+            Show-ContainerStatus $CONTAINER_NAME
         }
         else {
             Write-Error "Container '$CONTAINER_NAME' does not exist. Use 'deploy' action first."
+            exit 1
         }
     }
     
@@ -283,6 +303,7 @@ switch ($Action.ToLower()) {
         if (Test-ContainerRunning $CONTAINER_NAME) {
             Write-Step "Stopping container: $CONTAINER_NAME"
             docker stop $CONTAINER_NAME
+            if ($LASTEXITCODE -ne 0) { Write-Error "docker stop failed"; exit 1 }
             Write-Success "Container stopped successfully"
         }
         else {
@@ -293,11 +314,10 @@ switch ($Action.ToLower()) {
     "restart" {
         Write-Step "Restarting container: $CONTAINER_NAME"
         docker restart $CONTAINER_NAME
-        if ($LASTEXITCODE -eq 0) {
-            Write-Success "Container restarted successfully"
-            Wait-ContainerReady $CONTAINER_NAME
-            Show-ContainerStatus $CONTAINER_NAME
-        }
+        if ($LASTEXITCODE -ne 0) { Write-Error "docker restart failed"; exit 1 }
+        if (-not (Wait-ContainerReady $CONTAINER_NAME)) { exit 1 }
+        Write-Success "Container restarted successfully"
+        Show-ContainerStatus $CONTAINER_NAME
     }
     
     "rebuild" {

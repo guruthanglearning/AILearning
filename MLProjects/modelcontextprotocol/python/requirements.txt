@@ -1,6 +1,6 @@
 # Python MCP Server Dependencies
 # Core MCP dependencies
-mcp>=1.0.0
+mcp>=1.0.0,<2  # mcp_stock_server.py uses the 1.x low-level Server API (list_tools decorators), removed in 2.x
 
 # Data fetching
 yfinance>=0.2.18

@@ -125,7 +125,8 @@ function Invoke-Tests {
         Write-Info "Running TorchSharp Inspector tests..."
         dotnet test $TestProject --configuration $BuildConfig --logger "console;verbosity=minimal"
         if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Some tests failed, but continuing deployment"
+            Write-Error "Tests failed; not deploying. Fix them, or pass -SkipTests to deploy anyway."
+            exit 1
         }
     }
     
@@ -236,57 +237,71 @@ function Resolve-Ports {
     }
 }
 
+# One endpoint must answer HTTP 200 with the expected body within the retry window.
+# A bare 200 isn't enough (another app on the port can answer any path), so each check
+# has one content rule: Exact (trimmed body equals) or
+# JsonField + JsonValue (the body is a JSON object whose top-level field equals).
+function Test-Endpoint {
+    param([hashtable]$Check, [int]$Attempts = 12, [int]$DelaySeconds = 5)
+
+    $last = "no response"
+    for ($i = 1; $i -le $Attempts; $i++) {
+        try {
+            $Response = Invoke-WebRequest -Uri $Check.Url -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -ErrorAction Stop
+            $Body = $Response.Content
+            if ($Body -is [byte[]]) { $Body = [Text.Encoding]::UTF8.GetString($Body) }
+            $Body = [string]$Body
+            if ($Response.StatusCode -ne 200) {
+                $last = "HTTP $($Response.StatusCode)"
+            } elseif ($Check.ContainsKey("Exact") -and -not [string]::Equals($Body.Trim(), $Check.Exact, [StringComparison]::Ordinal)) {
+                $last = "body isn't '$($Check.Exact)'"
+            } elseif ($Check.ContainsKey("JsonField") -and -not (Test-JsonField $Body $Check.JsonField $Check.JsonValue)) {
+                $last = "JSON field '$($Check.JsonField)' isn't '$($Check.JsonValue)'"
+            } else {
+                return $null
+            }
+        } catch {
+            $last = $_.Exception.Message
+        }
+        if ($i -lt $Attempts) { Start-Sleep -Seconds $DelaySeconds }
+    }
+    return $last
+}
+
+function Test-JsonField([string]$Body, [string]$Field, [string]$Expected) {
+    if (-not $Body.TrimStart().StartsWith('{')) { return $false }
+    try { $Json = $Body | ConvertFrom-Json } catch { return $false }
+    # Ordinal comparisons: Windows PowerShell's -ceq/-ccontains are linguistic and ignore e.g. NUL
+    if (-not @($Json.PSObject.Properties.Name | Where-Object { [string]::Equals($_, $Field, [StringComparison]::Ordinal) })) { return $false }
+    return ($Json.$Field -is [string]) -and [string]::Equals($Json.$Field, $Expected, [StringComparison]::Ordinal)
+}
+
+# Every service must pass its check, or the deployment fails (exit 1)
 function Test-Deployment {
     Write-Info "Verifying deployment..."
-    
-    # Check API health
-    try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:8080/health" -UseBasicParsing -TimeoutSec 5
-        if ($Response.StatusCode -eq 200) {
-            Write-Success "NanoGPT API is responding"
+
+    $Checks = @(
+        @{ Name = "NanoGPT API";          Url = "http://localhost:8080/health";              Exact = "Healthy" },
+        @{ Name = "NanoGPT Dashboard";    Url = "http://localhost:5169/health";              Exact = "Healthy" },
+        @{ Name = "TorchSharp Inspector"; Url = "http://localhost:8082/api/health";          Exact = "Healthy" },
+        @{ Name = "Grafana";              Url = "http://localhost:$GrafanaPort/api/health";  JsonField = "database"; JsonValue = "ok" },
+        @{ Name = "Prometheus";           Url = "http://localhost:$PrometheusPort/-/ready";  Exact = "Prometheus Server is Ready." }
+    )
+
+    $Failed = @()
+    foreach ($Check in $Checks) {
+        $Problem = Test-Endpoint $Check
+        if ($null -eq $Problem) {
+            Write-Success "$($Check.Name) is healthy ($($Check.Url))"
+        } else {
+            Write-Error "$($Check.Name) failed its health check ($($Check.Url)): $Problem"
+            $Failed += $Check.Name
         }
-    } catch {
-        Write-Warning "NanoGPT API health check failed"
     }
-    
-    # Check Dashboard
-    try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:5169/health" -UseBasicParsing -TimeoutSec 5
-        if ($Response.StatusCode -eq 200) {
-            Write-Success "NanoGPT Dashboard is responding"
-        }
-    } catch {
-        Write-Warning "NanoGPT Dashboard health check failed"
-    }
-    
-    # Check TorchSharp Inspector
-    try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:8082/api/health" -UseBasicParsing -TimeoutSec 5
-        if ($Response.StatusCode -eq 200) {
-            Write-Success "TorchSharp Inspector is responding"
-        }
-    } catch {
-        Write-Warning "TorchSharp Inspector health check failed"
-    }
-    
-    # Check Grafana
-    try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:$GrafanaPort" -UseBasicParsing -TimeoutSec 5
-        if ($Response.StatusCode -eq 200) {
-            Write-Success "Grafana is responding"
-        }
-    } catch {
-        Write-Warning "Grafana health check failed"
-    }
-    
-    # Check Prometheus
-    try {
-        $Response = Invoke-WebRequest -Uri "http://localhost:$PrometheusPort" -UseBasicParsing -TimeoutSec 5
-        if ($Response.StatusCode -eq 200) {
-            Write-Success "Prometheus is responding"
-        }
-    } catch {
-        Write-Warning "Prometheus health check failed"
+
+    if ($Failed.Count -gt 0) {
+        Write-Error "Deployment is not healthy: $($Failed -join ', '). Check 'docker compose ps' and 'docker compose logs'."
+        exit 1
     }
 }
 

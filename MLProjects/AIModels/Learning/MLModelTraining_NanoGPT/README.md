@@ -438,7 +438,7 @@ MLModelTraining_NanoGPT/
 ├── docker-compose.yml               # api, dashboard, inspector, prometheus (:9091), grafana (:3002)
 ├── k8s/                             # Kubernetes: Kustomize manifests, deploy.ps1, add-hosts.ps1 (§4.5, §14.5)
 ├── build.ps1                        # clean → restore → build → test → publish [→ docker]
-├── deploy.ps1 / deploy.sh           # prerequisites → build → test → compose up → health wait
+├── deploy.ps1 / deploy.sh           # prerequisites → build → test → compose up → health wait → verify (exit 1 on any failure)
 ├── test-api.ps1 / simple-test.ps1   # smoke tests against a running API
 ├── requirements.txt                 # reference list of NuGet dependencies (not pip)
 ├── scripts/
@@ -553,7 +553,7 @@ The whole stack (API, dashboard, inspector, Prometheus and Grafana) runs in Dock
 ./deploy.sh                       # Linux/macOS equivalent (--skip-tests, --skip-build)
 ```
 
-The deploy scripts restore `NanoGpt.sln`, `TorchSharpInspector` and `TorchSharpInspector.Tests` (the inspector projects aren't in the solution), so they work on a fresh checkout. `deploy.ps1` runs in Windows PowerShell 5.1 and PowerShell 7+. The health wait polls for up to 5 minutes (30 × 10 s): a service with a health check must be `healthy`, the others must be `running`. If they aren't, the script exits with code 1.
+The deploy scripts restore `NanoGpt.sln`, `TorchSharpInspector` and `TorchSharpInspector.Tests` (the inspector projects aren't in the solution), so they work on a fresh checkout. `deploy.ps1` runs in Windows PowerShell 5.1 and PowerShell 7+. The health wait polls for up to 5 minutes (30 × 10 s): a service with a health check must be `healthy`, the others must be `running`. Then each service must answer its health endpoint with exactly HTTP 200 and the expected content: API, dashboard and inspector return `Healthy`, Grafana's `/api/health` is a JSON object with `"database": "ok"` (parsed with python3 or jq in `deploy.sh`), and Prometheus's `/-/ready` returns `Prometheus Server is Ready.`. Each endpoint gets 12 attempts with a 5 s timeout, 5 s apart (about a minute; up to 2 minutes if requests time out), checked one after another. If any fails, the script exits 1. The test step runs `TorchSharpInspector.Tests` and stops the deploy if they fail; it doesn't run `NanoGpt.sln`'s tests (run `dotnet test NanoGpt.sln` yourself), and `-SkipBuild` / `--skip-build` skip tests along with the build. Other steps that fail also stop the script with a non-zero code.
 
 Or with Compose directly:
 

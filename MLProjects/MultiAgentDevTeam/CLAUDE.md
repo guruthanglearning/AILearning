@@ -287,7 +287,7 @@ Don't open the localhost ports (Docker `:3000`/`:5000`, K8s NodePorts `:30000`/`
 "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" http://app.multiagentdevteam.local http://api.multiagentdevteam.local &
 ```
 
-The hostnames go through Docker Desktop's ingress-nginx (localhost:80) via `k8s/ingress.yaml` and need hosts-file entries for both names pointing at `127.0.0.1` (admin required). Before opening, check the deployment is up (`kubectl --context docker-desktop get pods -n multi-agent-dev-team`, `curl http://api.multiagentdevteam.local/health`). If not, confirm `kubectl config current-context` is `docker-desktop` (the script uses the current context, and the images use `imagePullPolicy: Never`, so they exist only in Docker Desktop), then run `powershell -NoProfile -File scripts/deploy-k8s.ps1` (`pwsh` isn't installed on this machine).
+The hostnames go through Docker Desktop's ingress-nginx (localhost:80) via `k8s/ingress.yaml` and need hosts-file entries for both names pointing at `127.0.0.1` (admin required). Before opening, check the deployment is up (`kubectl --context docker-desktop get pods -n multi-agent-dev-team`, `curl http://api.multiagentdevteam.local/health`). If not, run `powershell -NoProfile -File scripts/deploy-k8s.ps1` (`pwsh` isn't installed on this machine). It refuses any context but `docker-desktop` (the images use `imagePullPolicy: Never`, so they exist only there) and exits 1 unless both rollouts finish and the API and UI answer through the ingress. All three deploy scripts end with health checks (`scripts/Assert-Healthy.ps1`) and exit 1 on failure, so trust their exit code.
 
 ## Workflow Rules for Claude
 

@@ -30,6 +30,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "Resolve-AnthropicApiKey.ps1")
+. (Join-Path $PSScriptRoot "Assert-Healthy.ps1")
 
 $Root      = Split-Path -Parent $PSScriptRoot
 $K8sDir    = Join-Path $Root "k8s"
@@ -57,6 +58,15 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 Write-Host "Kubernetes cluster reachable." -ForegroundColor Green
+
+# The images are built locally with imagePullPolicy: Never, so they exist only in
+# Docker Desktop's cluster. Refuse to deploy into any other context (e.g. kind).
+$context = (kubectl config current-context 2>$null)
+if ($context -ne "docker-desktop") {
+    Write-Error "Current kubectl context is '$context', not 'docker-desktop'. Run: kubectl config use-context docker-desktop"
+    exit 1
+}
+Write-Host "Context: docker-desktop" -ForegroundColor Green
 
 # Resolve the API key before building anything, so a missing key fails fast
 $resolvedKey = Resolve-AnthropicApiKey -ApiKey $ApiKey -AllowMissing
@@ -126,16 +136,32 @@ Write-Host "`n[8/8] Restarting pods and waiting for them to be ready..." -Foregr
 kubectl rollout restart deployment/orchestrator deployment/ui -n $Namespace
 kubectl rollout status deployment/orchestrator -n $Namespace --timeout=120s
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "Orchestrator rollout timed out. Check: kubectl get pods -n $Namespace"
+    Write-Error "Orchestrator rollout timed out. Check: kubectl get pods -n $Namespace"
+    exit 1
 } else {
     Write-Host "  Orchestrator pod is ready!" -ForegroundColor Green
 }
 
 kubectl rollout status deployment/ui -n $Namespace --timeout=60s
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "UI rollout timed out. Check: kubectl get pods -n $Namespace"
+    Write-Error "UI rollout timed out. Check: kubectl get pods -n $Namespace"
+    exit 1
 } else {
     Write-Host "  UI pod is ready!" -ForegroundColor Green
+}
+
+# Verify through the ingress with Host headers (works without hosts-file entries).
+# Ingress-nginx can briefly route to a terminating pod right after a rollout, hence the retries.
+Write-Host "`nVerifying through the ingress..." -ForegroundColor Yellow
+try {
+    Assert-Healthy -Checks @(
+        @{ Name = "Orchestrator API"; Url = "http://localhost/health"; HostHeader = "api.multiagentdevteam.local" },
+        @{ Name = "UI";               Url = "http://localhost/";       HostHeader = "app.multiagentdevteam.local" }
+    )
+} catch {
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    Write-Host "  Check: kubectl get pods,ingress -n $Namespace" -ForegroundColor Gray
+    exit 1
 }
 
 # Summary

@@ -24,6 +24,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "Resolve-AnthropicApiKey.ps1")
+. (Join-Path $PSScriptRoot "Assert-Healthy.ps1")
 
 $Root      = Split-Path -Parent $PSScriptRoot
 $DockerDir = Join-Path $Root "docker"
@@ -61,23 +62,17 @@ Write-Host "`n[3/4] Starting containers..." -ForegroundColor Yellow
 docker compose -f $Compose up -d
 if ($LASTEXITCODE -ne 0) { Write-Error "Docker Compose up failed."; exit 1 }
 
-# Step 4: Health check
+# Step 4: Health check. A service that never answers fails the deployment.
 Write-Host "`n[4/4] Waiting for services to be healthy..." -ForegroundColor Yellow
-$maxAttempts = 10
-for ($i = 1; $i -le $maxAttempts; $i++) {
-    Start-Sleep -Seconds 3
-    try {
-        $response = Invoke-WebRequest -Uri "http://localhost:5000/health" -UseBasicParsing -TimeoutSec 5
-        if ($response.StatusCode -eq 200) {
-            Write-Host "  Orchestrator is healthy!" -ForegroundColor Green
-            break
-        }
-    } catch {
-        Write-Host "  Attempt $i/$maxAttempts - waiting for Orchestrator..." -ForegroundColor DarkYellow
-    }
-    if ($i -eq $maxAttempts) {
-        Write-Warning "Health check timed out. Check logs: docker logs orchestrator"
-    }
+try {
+    Assert-Healthy -Checks @(
+        @{ Name = "Orchestrator API"; Url = "http://localhost:5000/health" },
+        @{ Name = "UI";               Url = "http://localhost:3000/" }
+    )
+} catch {
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    Write-Host "  Check logs: docker logs orchestrator / docker compose -f `"$Compose`" logs" -ForegroundColor Gray
+    exit 1
 }
 
 Write-Host "`nDeployment complete!" -ForegroundColor Green

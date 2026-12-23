@@ -81,7 +81,9 @@ for ($i = 1; $i -le 20; $i++) {
     Write-Host "  Waiting for Orchestrator... attempt $i/20" -ForegroundColor DarkGray
 }
 if (-not $ready) {
-    Write-Warning "Orchestrator health check timed out. UI may not be able to reach the API."
+    Write-Host "Orchestrator health check timed out; stopping it." -ForegroundColor Red
+    if (-not $orchestrator.HasExited) { taskkill /PID $orchestrator.Id /T /F | Out-Null }
+    exit 1
 } else {
     Write-Host "  Orchestrator is healthy!" -ForegroundColor Green
 }

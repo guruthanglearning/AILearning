@@ -19,6 +19,8 @@
 #>
 
 function Test-JsonStatus([string]$Body, [string]$Expected) {
+    # Only a JSON object qualifies; PowerShell 7 can unwrap a one-element array [ {...} ]
+    if (-not $Body.TrimStart().StartsWith('{')) { return $false }
     try { $json = $Body | ConvertFrom-Json } catch { return $false }
     # Case-sensitive key, and the value must be a real string (not ["healthy"] or {"Status":...})
     if ($null -eq $json -or -not ($json.PSObject.Properties.Name -ccontains "status")) { return $false }

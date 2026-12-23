@@ -43,7 +43,9 @@ $null = Resolve-AnthropicApiKey -ApiKey $ApiKey
 
 # Port 5000 must be free: if Docker or an earlier run already serves it, the health
 # check in step 4 would pass for the wrong process. Checked first, so it fails fast.
-if (Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue) {
+# .NET's listener list needs no admin rights (Get-NetTCPConnection can fail with 'access denied').
+$listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+if ($listeners.Port -contains 5000) {
     Write-Error "Port 5000 is already in use (Docker deployment or an earlier run?). Stop it first, e.g. .\scripts\deploy-docker.ps1 -Down"
     exit 1
 }

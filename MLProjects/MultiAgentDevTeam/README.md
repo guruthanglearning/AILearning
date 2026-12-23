@@ -371,11 +371,11 @@ Copy-Item src/MultiAgentDevTeam.Orchestrator/appsettings.secrets.example.json `
 
 **React UI packages:** `node_modules` isn't committed. `deploy-local.ps1` runs `npm ci` on first use, and the UI Docker image installs its own packages.
 
-**Every deploy script checks its result** and exits 1 when the deployment isn't working. The Docker and Kubernetes scripts end with `scripts/Assert-Healthy.ps1`, which needs HTTP 200 *and* the expected content (the API's `"status":"healthy"` JSON, the UI's page title), since the UI answers 200 for any path:
+**Every deploy script checks its result** and exits 1 when one of the checks below fails. The Docker and Kubernetes scripts end with `scripts/Assert-Healthy.ps1`, which needs HTTP 200 *and* the expected content (the API's `"status":"healthy"` JSON, the UI's page title), since the UI answers 200 for any path:
 
 | Script | Checks | On failure |
 |---|---|---|
-| `deploy-local.ps1` | Port 5000 is free first; the API it started answers `/health`; `npm run dev` succeeds | Stops the orchestrator, exits 1 |
+| `deploy-local.ps1` | Port 5000 is free first; the API it started answers `/health`; `npm run dev` exits 0 (the UI dev server itself isn't health-checked, and Vite may pick another port if 3000 is taken) | Stops the orchestrator, exits 1 |
 | `deploy-docker.ps1` | Image builds; API `localhost:5000/health` and UI `localhost:3000` | Exits 1 |
 | `deploy-k8s.ps1` | Current context is `docker-desktop` (`-Down` included), and every kubectl call is pinned to it; each apply and the restart succeed; both rollouts finish; API and UI through the ingress (Host headers, so no hosts-file entries needed) | Exits 1 |
 

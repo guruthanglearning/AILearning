@@ -1253,6 +1253,19 @@ kubectl --context kind-stockresearch apply -f k8s\secret.yaml
 kubectl --context kind-stockresearch apply -k k8s\
 ```
 
+### Redeploy to both clusters (after the one-time setup)
+
+Once each cluster has the namespace and secret, `k8s\deploy.ps1` does a full redeploy and checks it:
+
+```powershell
+.\k8s\deploy.ps1                    # build images, roll out to Docker Desktop and kind, verify
+.\k8s\deploy.ps1 -SkipBuild         # reuse the current images
+.\k8s\deploy.ps1 -ApplyManifests    # also apply k8s\ (use when manifests changed)
+.\k8s\deploy.ps1 -Clusters docker-desktop
+```
+
+It checks that docker, kubectl and kind exist, runs `build.ps1`, loads the images into kind, restarts `backend` and `frontend` and waits for the rollouts. Then, per cluster, it checks that every running pod uses the image this run built or loaded (by image ID or digest), and that the health endpoints answer: Docker Desktop through the ingress (`api.stockresearch.local/healthz` must return `{"status":"ok"}`, `app.stockresearch.local` must serve the "StockResearch Platform" page), kind through NodePorts 30810 and 30300. Each endpoint needs exactly HTTP 200: 12 attempts 5 s apart, about a minute (up to 2 if requests time out). Any failure exits 1. The Docker Desktop checks need ingress-nginx installed and answering on localhost port 80 (the same requirement as the `*.stockresearch.local` URLs; the script sends Host headers, so it doesn't need the hosts-file entries itself). The kind frontend calls the Docker Desktop API (its API URL is baked in at build time), so its check only proves it renders; the kind backend is checked on its own port.
+
 ### Manifest layout
 
 ```
@@ -1262,6 +1275,7 @@ k8s/
 ├── secret.yaml.example     # template — copy to secret.yaml, fill keys, never commit
 ├── kustomization.yaml      # kubectl apply -k k8s/
 ├── build.ps1               # builds backend:latest + frontend:k8s images
+├── deploy.ps1              # redeploys both clusters and verifies them (exit 1 on failure)
 ├── kind-cluster.yaml       # kind cluster config with NodePort host mappings
 ├── postgres/
 │   ├── statefulset.yaml    # 1 replica, 5Gi PVC
@@ -1430,6 +1444,7 @@ StockRecommendationPlatform/
 │   ├── secret.yaml.example             ← Template; copy to secret.yaml (gitignored)
 │   ├── kustomization.yaml              ← kubectl apply -k k8s/
 │   ├── build.ps1                       ← Build both Docker images for K8s
+│   ├── deploy.ps1                      ← Redeploy to both clusters and verify (exit 1 on failure)
 │   ├── kind-cluster.yaml               ← kind cluster with NodePort host mappings
 │   ├── postgres/                       ← StatefulSet + ClusterIP service
 │   ├── redis/                          ← Deployment + ClusterIP service

@@ -10,7 +10,7 @@ Write-Host "  FRAUD DETECTION - DOCKER DEPLOYMENT" -ForegroundColor White
 Write-Host "=========================================================" -ForegroundColor Cyan
 Write-Host ""
 
-$ProjectRoot = "D:\Study\AILearning\MLProjects\creditcardfrauddetection"
+$ProjectRoot = $PSScriptRoot
 . (Join-Path $ProjectRoot "scripts\powershell\Assert-Healthy.ps1")
 
 # STEP 1: Force DOCKER Configuration
@@ -98,11 +98,11 @@ Write-Host ""
 
 # STEP 6: Wait for services
 Write-Host "[STEP 6] Waiting for services to start..." -ForegroundColor Yellow
-Write-Host "  This may take 30-60 seconds..." -ForegroundColor Gray
+Write-Host "  Each check retries for about a minute..." -ForegroundColor Gray
 try {
     Assert-Healthy -Checks @(
-        @{ Name = "API"; Url = "http://localhost:8000/health";         Contains = '"status":"healthy"' },
-        @{ Name = "UI";  Url = "http://localhost:8501/_stcore/health"; Contains = "ok" }
+        @{ Name = "API"; Url = "http://localhost:8000/health";         JsonStatus = "healthy" },
+        @{ Name = "UI";  Url = "http://localhost:8501/_stcore/health"; Exact = "ok" }
     )
 } catch {
     Write-Host "  [ERROR] $($_.Exception.Message)" -ForegroundColor Red

@@ -4,15 +4,23 @@
     Dot-source it, then call Assert-Healthy. Each check must return HTTP 200, and its
     body must contain the check's Contains text, within the retry window, or the
     function throws. A bare 200 isn't enough: another app on the port can answer 200 for any
-    path, so without a content check a wrong service on the port would still pass.
+    path. Give each check one content rule:
+      Exact      - the trimmed body must equal this text (e.g. Streamlit's "ok")
+      JsonStatus - the body must be JSON whose top-level "status" equals this value
+    Each check retries for about a minute (Attempts x DelaySeconds, plus request time).
 
 .EXAMPLE
     . (Join-Path $ProjectRoot "scripts\powershell\Assert-Healthy.ps1")
     Assert-Healthy -Checks @(
-        @{ Name = "API"; Url = "http://localhost:8000/health"; Contains = '"status":"healthy"' },
-        @{ Name = "UI";  Url = "http://localhost:8501/_stcore/health"; Contains = "ok" }
+        @{ Name = "API"; Url = "http://localhost:8000/health";         JsonStatus = "healthy" },
+        @{ Name = "UI";  Url = "http://localhost:8501/_stcore/health"; Exact = "ok" }
     )
 #>
+
+function Test-JsonStatus([string]$Body, [string]$Expected) {
+    try { $json = $Body | ConvertFrom-Json } catch { return $false }
+    return ($null -ne $json) -and ($json.PSObject.Properties.Name -contains "status") -and ([string]$json.status -ceq $Expected)
+}
 
 function Assert-Healthy {
     param(
@@ -37,8 +45,10 @@ function Assert-Healthy {
                 if ($body -is [byte[]]) { $body = [Text.Encoding]::UTF8.GetString($body) }
                 if ($response.StatusCode -ne 200) {
                     $lastError = "HTTP $($response.StatusCode)"
-                } elseif ($check.ContainsKey("Contains") -and -not ([string]$body).Contains($check.Contains)) {
-                    $lastError = "HTTP 200 but the body doesn't contain '$($check.Contains)' (wrong service?)"
+                } elseif ($check.ContainsKey("Exact") -and ([string]$body).Trim() -cne $check.Exact) {
+                    $lastError = "HTTP 200 but the body isn't '$($check.Exact)' (wrong service?)"
+                } elseif ($check.ContainsKey("JsonStatus") -and -not (Test-JsonStatus -Body ([string]$body) -Expected $check.JsonStatus)) {
+                    $lastError = "HTTP 200 but the JSON top-level status isn't '$($check.JsonStatus)' (wrong service?)"
                 } else {
                     $ok = $true
                     break

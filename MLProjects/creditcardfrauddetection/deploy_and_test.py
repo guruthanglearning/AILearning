@@ -19,7 +19,7 @@ class DeploymentTester:
     def __init__(self, mode="local", verbose=False):
         self.mode = mode  # 'local' or 'docker'
         self.verbose = verbose
-        self.project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.project_root = os.path.dirname(os.path.abspath(__file__))
         self.test_results = {
             "deployment_mode": mode,
             "timestamp": datetime.now().isoformat(),
@@ -111,15 +111,30 @@ class DeploymentTester:
             self.stage_result("Build Docker Images", False, time.time() - start_time, {"error": str(e)})
             return False
     
-    def wait_for_healthy(self, checks: List[Tuple[str, str, str]], attempts: int = 20, delay: float = 3) -> bool:
-        """Poll each (name, url, expected_text) until it returns HTTP 200 with the text in its body.
+    @staticmethod
+    def body_matches(body: str, rule: str, expected: str) -> bool:
+        """rule "exact": the trimmed body equals expected (Streamlit's "ok").
+        rule "json_status": the body is JSON whose top-level "status" equals expected."""
+        if rule == "exact":
+            return body.strip() == expected
+        if rule == "json_status":
+            try:
+                data = json.loads(body)
+            except ValueError:
+                return False
+            return isinstance(data, dict) and data.get("status") == expected
+        raise ValueError(f"unknown rule {rule!r}")
+
+    def wait_for_healthy(self, checks: List[Tuple[str, str, str, str]], attempts: int = 20, delay: float = 3) -> bool:
+        """Poll each (name, url, rule, expected) until it returns HTTP 200 with a matching body.
 
         A bare 200 isn't enough, since another app on the port can answer any path.
-        Returns False (after logging which check failed) if any never does.
+        Each check retries for about a minute. Returns False (after logging which
+        check failed) if any never passes.
         """
         import requests
         all_ok = True
-        for name, url, expected in checks:
+        for name, url, rule, expected in checks:
             last_error = "no response"
             ok = False
             for attempt in range(1, attempts + 1):
@@ -127,8 +142,8 @@ class DeploymentTester:
                     response = requests.get(url, timeout=5, allow_redirects=False)
                     if response.status_code != 200:
                         last_error = f"HTTP {response.status_code}"
-                    elif expected not in response.text:
-                        last_error = f"HTTP 200 but the body doesn't contain {expected!r} (wrong service?)"
+                    elif not self.body_matches(response.text, rule, expected):
+                        last_error = f"HTTP 200 but the body doesn't match {rule} {expected!r} (wrong service?)"
                     else:
                         ok = True
                         break
@@ -168,8 +183,8 @@ class DeploymentTester:
             # Wait for services to be healthy; a deployment that isn't serving fails here
             self.log("Waiting for services to become healthy...")
             if not self.wait_for_healthy([
-                ("API", "http://localhost:8000/health", '"status":"healthy"'),
-                ("UI", "http://localhost:8501/_stcore/health", "ok"),
+                ("API", "http://localhost:8000/health", "json_status", "healthy"),
+                ("UI", "http://localhost:8501/_stcore/health", "exact", "ok"),
             ]):
                 self.stage_result("Deploy Docker", False, time.time() - start_time,
                                   {"error": "services did not become healthy"})

@@ -14,7 +14,7 @@ param(
     [switch]$Help
 )
 
-$ProjectRoot = "D:\Study\AILearning\MLProjects\creditcardfrauddetection"
+$ProjectRoot = $PSScriptRoot
 $DockerEnvFile = Join-Path $ProjectRoot ".env.docker"
 $DockerComposeFile = Join-Path $ProjectRoot "docker-compose.yml"
 . (Join-Path $ProjectRoot "scripts\powershell\Assert-Healthy.ps1")
@@ -172,8 +172,8 @@ Write-Host "✅ Containers started" -ForegroundColor Green
 Write-Host "`n🔍 Checking API and UI health..." -ForegroundColor Yellow
 try {
     Assert-Healthy -Checks @(
-        @{ Name = "API"; Url = "http://localhost:8000/health";         Contains = '"status":"healthy"' },
-        @{ Name = "UI";  Url = "http://localhost:8501/_stcore/health"; Contains = "ok" }
+        @{ Name = "API"; Url = "http://localhost:8000/health";         JsonStatus = "healthy" },
+        @{ Name = "UI";  Url = "http://localhost:8501/_stcore/health"; Exact = "ok" }
     )
 } catch {
     Write-Host "❌ $($_.Exception.Message)" -ForegroundColor Red

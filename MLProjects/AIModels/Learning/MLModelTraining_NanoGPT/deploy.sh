@@ -5,8 +5,6 @@
 
 set -e  # Exit on any error
 
-echo "🚀 Starting TorchSharp Inspector Deployment..."
-
 # Configuration
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOCKER_COMPOSE_FILE="$PROJECT_ROOT/docker-compose.yml"
@@ -309,6 +307,7 @@ display_urls() {
 
 # Main deployment process
 main() {
+    echo "🚀 Starting TorchSharp Inspector Deployment..."
     log_info "TorchSharp Inspector Deployment Script v1.0.0"
     log_info "================================================"
     
@@ -364,5 +363,8 @@ main() {
     log_success "🎉 Deployment completed successfully!"
 }
 
-# Execute main function
-main "$@"
+# Execute main function, unless the script is sourced (the health-check tests in
+# tests/deploy load its functions that way)
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

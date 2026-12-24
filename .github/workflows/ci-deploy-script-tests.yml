@@ -1,0 +1,114 @@
+name: Deploy script tests
+
+# Tests for deploy-script health checks: Pester under both Windows PowerShell 5.1 and
+# PowerShell 7, and the Bash tests for deploy.sh on Linux and Windows (Git Bash)
+on:
+  push:
+    paths:
+      - "MLProjects/creditcardfrauddetection/scripts/powershell/**"
+      - "MLProjects/creditcardfrauddetection/tests/powershell/**"
+      - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/deploy.ps1"
+      - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/deploy.sh"
+      - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/tests/deploy/**"
+      - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/.gitattributes"
+      - ".github/workflows/ci-deploy-script-tests.yml"
+  pull_request:
+    paths:
+      - "MLProjects/creditcardfrauddetection/scripts/powershell/**"
+      - "MLProjects/creditcardfrauddetection/tests/powershell/**"
+      - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/deploy.ps1"
+      - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/deploy.sh"
+      - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/tests/deploy/**"
+      - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/.gitattributes"
+      - ".github/workflows/ci-deploy-script-tests.yml"
+
+jobs:
+  pester:
+    name: Pester (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python (stub HTTP server)
+        id: python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Pester 5.x only (5.5 or later, below 6): the tests use Pester 5 syntax
+      - name: Install Pester 5
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          $p5 = { $_.Version -ge [version]"5.5" -and $_.Version -lt [version]"6.0" }
+          if (-not (Get-Module -ListAvailable Pester | Where-Object $p5)) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Install-Module Pester -MinimumVersion 5.5 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
+          }
+          (Get-Module -ListAvailable Pester | Where-Object $p5 | Sort-Object Version -Descending | Select-Object -First 1).Version.ToString()
+
+      - name: creditcardfrauddetection Assert-Healthy
+        working-directory: MLProjects/creditcardfrauddetection
+        env:
+          HEALTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          Import-Module Pester -MinimumVersion 5.5 -MaximumVersion 5.99.99
+          $c = New-PesterConfiguration
+          $c.Run.Path = "tests/powershell"
+          $c.Run.Exit = $true
+          $c.Output.Verbosity = "Detailed"
+          Invoke-Pester -Configuration $c
+
+      - name: NanoGPT deploy.ps1 health checks
+        working-directory: MLProjects/AIModels/Learning/MLModelTraining_NanoGPT
+        env:
+          HEALTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          Import-Module Pester -MinimumVersion 5.5 -MaximumVersion 5.99.99
+          $c = New-PesterConfiguration
+          $c.Run.Path = "tests/deploy"
+          $c.Run.Exit = $true
+          $c.Output.Verbosity = "Detailed"
+          Invoke-Pester -Configuration $c
+
+  bash:
+    name: Bash deploy.sh tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python (stub HTTP server)
+        id: python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # REQUIRE_JQ=1: the jq fallback cases must run here, not be skipped
+      - name: NanoGPT deploy.sh health checks
+        env:
+          HEALTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+          REQUIRE_JQ: "1"
+        run: |
+          jq --version
+          bash MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/tests/deploy/deploy_sh_tests.sh

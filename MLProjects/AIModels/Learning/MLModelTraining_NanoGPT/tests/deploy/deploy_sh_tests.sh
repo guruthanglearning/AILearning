@@ -97,8 +97,12 @@ served() {
     stats="${stats%$'\n'*}"
     case "$stats" in "{"*"}") ;; *) echo ERR; return ;; esac
     [ "$code" = "200" ] || { echo ERR; return; }
-    n="$(printf '%s' "$stats" | tr ',{}' '\n\n\n' | grep -F "\"$1 $2\":" | sed 's/.*://; s/[^0-9]//g')"
-    echo "${n:-0}"
+    # No entry means 0; an entry whose value isn't a plain count is an error, not 0
+    n="$(printf '%s' "$stats" | tr ',{}' '\n\n\n' | grep -F "\"$1 $2\":")"
+    if [ -z "$n" ]; then echo 0; return; fi
+    n="${n#*\":}"
+    n="$(printf '%s' "$n" | tr -d ' \t\r')"
+    if is_count "$n"; then echo "$n"; else echo ERR; fi
 }
 
 # A directory of parser wrappers: each logs "<name>:probe" (json_database_ok's

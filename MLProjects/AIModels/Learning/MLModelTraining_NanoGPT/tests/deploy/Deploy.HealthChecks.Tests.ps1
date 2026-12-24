@@ -10,8 +10,14 @@
 
 BeforeAll {
     $script:ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+    # The deployment-config test expects the default ports: hide any overrides while
+    # deploy.ps1 reads them, then put them back
+    $savedPorts = @{ G = $env:NANOGPT_GRAFANA_PORT; P = $env:NANOGPT_PROMETHEUS_PORT }
+    Remove-Item Env:NANOGPT_GRAFANA_PORT, Env:NANOGPT_PROMETHEUS_PORT -ErrorAction SilentlyContinue
     # Dot-sourcing loads the functions; deploy.ps1 skips Main when dot-sourced
     . (Join-Path $ProjectRoot "deploy.ps1")
+    if ($savedPorts.G) { $env:NANOGPT_GRAFANA_PORT = $savedPorts.G }
+    if ($savedPorts.P) { $env:NANOGPT_PROMETHEUS_PORT = $savedPorts.P }
 
     $shared = "D:\Study\AILearning\shared_Environment\Scripts\python.exe"
     $python = if ($env:HEALTH_TEST_PYTHON) { $env:HEALTH_TEST_PYTHON } elseif (Test-Path $shared) { $shared } else { "python" }
@@ -61,12 +67,26 @@ AfterAll {
     Remove-Item $StubOut, $StubErr -ErrorAction SilentlyContinue
 }
 
-Describe "deploy.ps1 checks match these tests" {
-    It "Test-Deployment uses the rules tested here" {
-        $src = Get-Content -Raw (Join-Path $ProjectRoot "deploy.ps1")
-        $src | Should -Match 'Url = "http://localhost:8080/health";\s+Exact = "Healthy"'
-        $src | Should -Match 'JsonField = "database"; JsonValue = "ok"'
-        $src | Should -Match 'Exact = "Prometheus Server is Ready\."'
+Describe "Test-Deployment" {
+    It "checks all five endpoints, in order, with the expected URLs and rules" {
+        # Record the checks Test-Deployment really passes, instead of reading its source
+        $script:Recorded = [Collections.Generic.List[string]]::new()
+        Mock Test-Endpoint {
+            $rule = ($Check.Keys | Where-Object { $_ -notin "Name", "Url" } | Sort-Object | ForEach-Object { "$_=$($Check[$_])" }) -join ";"
+            $script:Recorded.Add("$($Check.Name)|$($Check.Url)|$rule")
+            $null
+        }
+        Test-Deployment 6>$null
+        $expected = @(
+            "NanoGPT API|http://localhost:8080/health|Exact=Healthy"
+            "NanoGPT Dashboard|http://localhost:5169/health|Exact=Healthy"
+            "TorchSharp Inspector|http://localhost:8082/api/health|Exact=Healthy"
+            "Grafana|http://localhost:3002/api/health|JsonField=database;JsonValue=ok"
+            "Prometheus|http://localhost:9091/-/ready|Exact=Prometheus Server is Ready."
+        )
+        # Case-sensitive, element by element
+        $Recorded.Count | Should -Be 5
+        for ($i = 0; $i -lt 5; $i++) { $Recorded[$i] | Should -BeExactly $expected[$i] }
     }
 }
 
@@ -121,6 +141,7 @@ Describe "Test-Endpoint over HTTP" {
             @{ Case = "Exact: case differs";                     Path = "/healthy-lower";       Rule = "ExactHealthy";   Status = 200; Reason = "^body isn't 'Healthy'$" }
             @{ Case = "Exact: NUL inside the body";              Path = "/healthy-nul";         Rule = "ExactHealthy";   Status = 200; Reason = "^body isn't 'Healthy'$" }
             @{ Case = "Exact: NUL at the end of the body";       Path = "/healthy-nul-end";     Rule = "ExactHealthy";   Status = 200; Reason = "^body isn't 'Healthy'$" }
+            @{ Case = "HTTP 202 (a 2xx that isn't 200)";         Path = "/accepted";            Rule = "ExactHealthy";   Status = 202; Reason = "^HTTP 202$" }
             @{ Case = "HTTP 500 with a matching body";           Path = "/server-error";        Rule = "ExactHealthy";   Status = 500; Reason = "\(500\)|\b500 \(" }
             @{ Case = "HTTP 404";                                Path = "/missing";             Rule = "ExactHealthy";   Status = 404; Reason = "\(404\)|\b404 \(" }
             @{ Case = "Grafana: database failing";               Path = "/grafana-failing";     Rule = "GrafanaRule";    Status = 200; Reason = "^JSON field 'database' isn't 'ok'$" }
@@ -167,6 +188,7 @@ Describe "Test-Endpoint over HTTP" {
             $problem = Test-Endpoint @{ Name = "stub"; Url = "$Base/retry-count"; Exact = "Healthy" } -Attempts 3 -DelaySeconds 7
             $problem | Should -Be "body isn't 'Healthy'"
             Get-Served "/retry-count" 200 | Should -Be ($before + 3)
+            Should -Invoke Start-Sleep -Times 2 -Exactly
             Should -Invoke Start-Sleep -Times 2 -Exactly -ParameterFilter { $Seconds -eq 7 }
         }
 
@@ -175,6 +197,7 @@ Describe "Test-Endpoint over HTTP" {
             $before = Get-Served "/retry-count" 200
             Test-Endpoint @{ Name = "stub"; Url = "$Base/retry-count"; Exact = "Healthy" } | Should -Be "body isn't 'Healthy'"
             Get-Served "/retry-count" 200 | Should -Be ($before + 12)
+            Should -Invoke Start-Sleep -Times 11 -Exactly
             Should -Invoke Start-Sleep -Times 11 -Exactly -ParameterFilter { $Seconds -eq 5 }
         }
     }

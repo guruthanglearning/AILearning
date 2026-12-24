@@ -59,7 +59,7 @@ This is a learning project, and some parts are deliberately simplified. The tabl
 | Prometheus / Grafana | ⚠️ Config only | Containers and datasource are configured, but no service exposes a Prometheus `/metrics` endpoint and no Grafana dashboards are provisioned. |
 | Docker Compose deployment | ✅ Working | All five services start. The API, dashboard and inspector report `healthy`, and the dashboard container calls the API container via `API_URL`. |
 | Kubernetes deployment | ✅ Working | `k8s/deploy.ps1` deploys all five services to Docker Desktop's cluster (namespace `nanogpt`), exposed through ingress-nginx at `*.nanogpt.local`. |
-| Automated tests | ✅ 32 passing | Unit 12, integration 11, inspector 9 (see [§14.4](#144-testing)) |
+| Automated tests | ✅ 32 .NET tests passing, plus deploy-script tests | .NET: unit 12, integration 11, inspector 9. Deploy-script health checks: Pester 48, Bash 39 (see [§14.4](#144-testing)) |
 
 ---
 
@@ -530,8 +530,8 @@ The API `Dockerfile` is a multi-stage build: `sdk:8.0` restore/build → publish
 | `NanoGpt.Tests.Unit` | 12 | Character encode/decode round-trips, vocabulary construction, configuration bounds, 90/10 split arithmetic, perplexity = exp(loss). These test the logic with local helpers and don't call the `NanoGpt.Core` classes yet. |
 | `NanoGpt.Tests.Integration` | 11 | In-process API through `WebApplicationFactory<Program>`: `/health`, model status, generation (valid, `""` → 200, `null` → 400), training status, metrics, training start, the **OpenAPI schema** (`prompt` required and non-null), the data file when present, and **`config.json` ↔ `TrainingConfig`** (unmapped keys disallowed; model, dataset and key optimization values compared) |
 | `TorchSharpInspector.Tests` | 9 | `HomeController` actions, `SystemDiagnosticsService`, diagnostics model construction, basic sanity checks |
-| `tests/deploy/Deploy.HealthChecks.Tests.ps1` (Pester 5) | 47 | `deploy.ps1`'s `Test-Endpoint` and `Test-JsonField`. Covers the exact rule (trimming, case, NUL bytes), Grafana JSON (nested, root array, trailing garbage, two objects, key and value case, non-string, NUL), Prometheus readiness text, HTTP 500/404, redirects not followed, refused connections, byte bodies, and retry counts (`Start-Sleep` mocked) |
-| `tests/deploy/deploy_sh_tests.sh` (Bash) | 39 | `deploy.sh`'s `check_endpoint` and `json_database_ok`, with the same cases. Adds redirects with a `~/.curlrc` that turns on `location`, and the JSON parser fallback: python3, then python if python3 is a Microsoft Store stub, then jq, else an error saying what to install. The 2 jq cases are skipped without jq unless `REQUIRE_JQ=1` |
+| `tests/deploy/Deploy.HealthChecks.Tests.ps1` (Pester 5) | 48 | `deploy.ps1`'s `Test-Endpoint` and `Test-JsonField`. Covers the exact rule (trimming, case, NUL bytes), Grafana JSON (nested, root array, trailing garbage, two objects, key and value case, non-string, NUL), Prometheus readiness text, HTTP 202 (a 2xx that isn't 200), 500 and 404, redirects not followed, refused connections, byte bodies, retry counts (`Start-Sleep` mocked), and the five checks `Test-Deployment` runs (URLs and rules) |
+| `tests/deploy/deploy_sh_tests.sh` (Bash) | 39 | `deploy.sh`'s `check_endpoint`, `json_database_ok` and `verify_deployment`, with the same cases. Adds redirects with a `~/.curlrc` that turns on `location`, and the JSON parser fallback: python3, then python if python3 is a Microsoft Store stub, then jq, else an error saying what to install. Each wrapper logs whether it was only probed or actually parsed, and jq is offered alongside Python when installed, so a wrong order fails. The 2 jq-only cases are skipped without jq unless `REQUIRE_JQ=1` |
 
 ```powershell
 dotnet test NanoGpt.sln                                   # unit + integration

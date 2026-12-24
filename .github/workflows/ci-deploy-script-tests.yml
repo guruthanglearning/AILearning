@@ -10,6 +10,7 @@ on:
       - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/deploy.ps1"
       - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/deploy.sh"
       - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/tests/deploy/**"
+      - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/.gitattributes"
       - ".github/workflows/ci-deploy-script-tests.yml"
   pull_request:
     paths:
@@ -18,6 +19,7 @@ on:
       - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/deploy.ps1"
       - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/deploy.sh"
       - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/tests/deploy/**"
+      - "MLProjects/AIModels/Learning/MLModelTraining_NanoGPT/.gitattributes"
       - ".github/workflows/ci-deploy-script-tests.yml"
 
 jobs:

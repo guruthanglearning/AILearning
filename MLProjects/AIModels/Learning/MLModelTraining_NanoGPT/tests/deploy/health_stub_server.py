@@ -26,6 +26,7 @@ ROUTES = {
     "/healthy-lower": (200, TEXT, b"healthy", {}),
     "/healthy-nul": (200, TEXT, b"He\x00althy", {}),
     "/healthy-nul-end": (200, TEXT, b"Healthy\x00", {}),
+    "/accepted": (202, TEXT, b"Healthy", {}),
     "/server-error": (500, TEXT, b"Healthy", {}),
     "/redirect": (302, TEXT, b"", {"Location": "/redirect-target"}),
     "/redirect-target": (200, TEXT, b"Healthy", {}),
